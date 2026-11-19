@@ -1,4 +1,4 @@
-/* MindFort rule engine — mirrors backend precedence:
+/* MindFort rule engine ï¿½ mirrors backend precedence:
    whitelist > explicit block (priority asc) > category > allow.
    Used by the service worker to decide which DNR rules to install. */
 'use strict';
@@ -91,7 +91,7 @@ function evaluateUrl(payload, url, now) {
 
   // 4. schedules: if any active schedule lists categories, those category domains apply
   //    (handled above via toggles; schedule enforcement of user rules is approximated
-  //     by only installing rules whose schedule is active — see buildDnrRules)
+  //     by only installing rules whose schedule is active ï¿½ see buildDnrRules)
 
   return { blocked: false };
 }
@@ -104,7 +104,7 @@ function urlFilterFor(value) {
   return v.length >= 2 ? '*' + v + '*' : null;
 }
 function regexFor(value) {
-  const v = String(value).toLowerCase().replace(/[.*+?^${}()|[\]\]/g, '\$&');
+  const v = String(value).toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return v.length >= 2 ? '(^|[^a-z0-9])' + v + '([^a-z0-9]|$)' : null;
 }
 function keywordCondition(r) {
@@ -144,7 +144,7 @@ function buildDnrRules(payload, now) {
     // skip category-tagged rules whose toggle is off
     if (r.category && payload.toggles && payload.toggles[r.category] === false) continue;
     // schedule-scoped categories: rule applies only while a schedule covering
-    // its category is active OR no schedule references it — simplified: apply always
+    // its category is active OR no schedule references it ï¿½ simplified: apply always
     // when the category toggle is on; schedules mainly gate category domains below.
     const isDomain = String(r.value).includes('.');
     const cond = isDomain
