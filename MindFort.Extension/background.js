@@ -53,6 +53,12 @@ async function sync() {
     payload.dnrRules = buildDnrRules(payload);
     await rebuildRules(payload, 'live');
   } catch (e) {
+    // fail-open: if we have never successfully loaded rules, ensure nothing is blocked
+    const st = (await chrome.storage.local.get(STATE_KEY))[STATE_KEY] || {};
+    if(!st.lastSyncAt){
+      const ex = await chrome.declarativeNetRequest.getDynamicRules();
+      if(ex.length) await chrome.declarativeNetRequest.updateDynamicRules({removeRuleIds: ex.map(r=>r.id)});
+    }
     // keep last-known-good rules; record failure
     const cur = (await chrome.storage.local.get(STATE_KEY))[STATE_KEY] || {};
     await chrome.storage.local.set({ [STATE_KEY]: { ...cur, lastSyncOk: false, lastError: String(e && e.message || e), lastAttemptAt: Date.now() } });

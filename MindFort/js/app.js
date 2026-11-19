@@ -243,9 +243,7 @@
       const fr = await MFAuth.request('/accountability/friends', 'GET');
       if(!(fr.friends||[]).length){
         const inv = await ask({title:'Connect a trusted friend', ok:'Send invite', cancelText:'Cancel',
-          body:'Friend approval requires a connected trusted friend.
-
-Enter their MindFort account email to send an invitation. They must accept it before approvals work.'});
+          body:'Friend approval requires a connected trusted friend.\n\nEnter their MindFort account email to send an invitation. They must accept it before approvals work.'});
         if(typeof inv !== 'string') return false;
         try{ await MFAuth.request('/accountability/friends/invite','POST',{email:inv.trim()}); }
         catch(e){ toast(e.message); return false; }
@@ -996,9 +994,7 @@ Enter their MindFort account email to send an invitation. They must accept it be
       try{
         const r = await MFAuth.request('/device/pair','POST',{});
         await ask({title:'Connect extension', cancel:false, ok:'Done',
-          body:'In the extension Options page, choose "Pair with dashboard" and enter this code within 5 minutes:
-
-'+r.code});
+          body:'In the extension Options page, choose "Pair with dashboard" and enter this code within 5 minutes:\n\n'+r.code});
       }catch(e){ toast(e.message); }
     };
     $('btnLogout').onclick = async () => {
