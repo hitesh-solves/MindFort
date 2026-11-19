@@ -29,7 +29,7 @@ public class SecurityConfig {
 
     private final BearerTokenFilter bearerTokenFilter;
 
-    @Value("${mindfort.cors.allowed-origins:http://localhost:*,http://127.0.0.1:*}")
+    @Value("${mindfort.cors.allowed-origins:http://localhost:*,http://127.0.0.1:*,chrome-extension://*,moz-extension://*}")
     private String allowedOrigins;
 
     public SecurityConfig(BearerTokenFilter bearerTokenFilter) {
