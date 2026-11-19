@@ -483,11 +483,11 @@ public class MindfortService {
         prefsRepo.save(prefs);
 
         if (body.get("lists") instanceof Map<?, ?> lists) {
-            Map<String, String> previousCategories = captureRuleCategories(user);
+            Map<String, BlockRule> previousRules = capturePreviousRules(user);
             ruleRepo.deleteByUserId(user.getId());
             ruleRepo.flush();
-            saveRulesForType(user, lists.get("block"), BlockRule.ListType.BLOCK, previousCategories);
-            saveRulesForType(user, lists.get("white"), BlockRule.ListType.WHITE, previousCategories);
+            saveRulesForType(user, lists.get("block"), BlockRule.ListType.BLOCK, previousRules);
+            saveRulesForType(user, lists.get("white"), BlockRule.ListType.WHITE, previousRules);
         }
 
         return buildUserState(user, prefs);
@@ -1286,26 +1286,29 @@ public class MindfortService {
         }
     }
 
-    private Map<String, String> captureRuleCategories(AppUser user) {
-        Map<String, String> categories = new HashMap<>();
+    private Map<String, BlockRule> capturePreviousRules(AppUser user) {
+        Map<String, BlockRule> rules = new HashMap<>();
         for (BlockRule rule : ruleRepo.findByUserIdOrderByCreatedAtDesc(user.getId())) {
-            if (rule.getCategory() != null && rule.getRuleValue() != null) {
-                categories.putIfAbsent(rule.getListType().name() + ":" + rule.getItemType().name() + ":"
-                        + rule.getRuleValue().toLowerCase(), rule.getCategory());
+            if (rule.getRuleValue() != null) {
+                rules.putIfAbsent(ruleKey(rule.getListType(), rule.getItemType(), rule.getRuleValue()), rule);
             }
         }
-        return categories;
+        return rules;
+    }
+
+    private String ruleKey(BlockRule.ListType listType, BlockRule.ItemType itemType, String value) {
+        return listType.name() + ":" + itemType.name() + ":" + value.toLowerCase();
     }
 
     private void saveRulesForType(AppUser user, Object rawMap, BlockRule.ListType listType,
-                                  Map<String, String> previousCategories) {
+                                  Map<String, BlockRule> previousRules) {
         if (!(rawMap instanceof Map<?, ?> m)) return;
-        saveRuleItems(user, m.get("apps"), listType, BlockRule.ItemType.APP, previousCategories);
-        saveRuleItems(user, m.get("sites"), listType, BlockRule.ItemType.SITE, previousCategories);
+        saveRuleItems(user, m.get("apps"), listType, BlockRule.ItemType.APP, previousRules);
+        saveRuleItems(user, m.get("sites"), listType, BlockRule.ItemType.SITE, previousRules);
     }
 
     private void saveRuleItems(AppUser user, Object rawList, BlockRule.ListType listType,
-                               BlockRule.ItemType itemType, Map<String, String> previousCategories) {
+                               BlockRule.ItemType itemType, Map<String, BlockRule> previousRules) {
         if (!(rawList instanceof List<?> items)) return;
         if (items.size() > MAX_LIST_ITEMS) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Too many list items. Maximum is 200.");
@@ -1321,9 +1324,21 @@ public class MindfortService {
                 rule.setListType(listType);
                 rule.setItemType(itemType);
                 rule.setRuleValue(n);
-                String key = listType.name() + ":" + itemType.name() + ":" + n.toLowerCase();
-                rule.setCategory(previousCategories.get(key));
-                rule.setCreatedAt(base.minusMillis(idx++));
+                BlockRule previous = previousRules.get(ruleKey(listType, itemType, n));
+                if (previous != null) {
+                    rule.setCategory(previous.getCategory());
+                    rule.setEnabled(previous.isEnabled());
+                    rule.setPriority(previous.getPriority());
+                    rule.setSource(previous.getSource());
+                    rule.setMatchWholeWord(previous.isMatchWholeWord());
+                    rule.setDeviceScope(previous.getDeviceScope());
+                    if (previous.getCreatedAt() != null) {
+                        rule.setCreatedAt(previous.getCreatedAt());
+                    }
+                }
+                if (rule.getCreatedAt() == null) {
+                    rule.setCreatedAt(base.minusMillis(idx++));
+                }
                 ruleRepo.save(rule);
             }
         }

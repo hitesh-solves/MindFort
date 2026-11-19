@@ -8,6 +8,7 @@ import com.mindfort.mindfort.service.MindfortService;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.http.MediaType;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
@@ -26,6 +27,7 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.reset;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
@@ -243,5 +245,28 @@ class RuleEngineV2Tests {
         } finally {
             service.deleteAccount(user);
         }
+    }
+
+    @Test
+    void bulkUserDataSavePreservesRuleV2Metadata() throws Exception {
+        AppUser user = createVerifiedUser("bulkmeta");
+        String token = (String) service.login(user.getEmail(), "SecurePass123!").get("token");
+
+        service.addBlockRule(user, "block", "sites", "keepme.example.com", "adult",
+                Map.of("enabled", "false", "priority", "7", "matchWholeWord", "true", "deviceScope", "browser"));
+
+        // Dashboard bulk save round-trips the same value through lists.
+        mockMvc.perform(put("/api/user/data").header("Authorization", "Bearer " + token)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"lists\":{\"block\":{\"apps\":[],\"sites\":[\"keepme.example.com\"]},\"white\":{\"apps\":[],\"sites\":[]}}}"))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(get("/api/user/data").header("Authorization", "Bearer " + token))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.ruleDetails[0].value").value("keepme.example.com"))
+                .andExpect(jsonPath("$.ruleDetails[0].enabled").value(false))
+                .andExpect(jsonPath("$.ruleDetails[0].priority").value(7))
+                .andExpect(jsonPath("$.ruleDetails[0].matchWholeWord").value(true))
+                .andExpect(jsonPath("$.ruleDetails[0].deviceScope").value("browser"));
     }
 }
