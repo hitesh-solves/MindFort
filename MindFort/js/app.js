@@ -992,6 +992,15 @@ Enter their MindFort account email to send an invitation. They must accept it be
     $('resetRequestForm').onsubmit = submitResetRequest;
     $('resetForm').onsubmit = submitReset;
     $('resetBack').onclick = () => { authMode = 'login'; renderAccount(); };
+    $('btnPairExt').onclick = async () => {
+      try{
+        const r = await MFAuth.request('/device/pair','POST',{});
+        await ask({title:'Connect extension', cancel:false, ok:'Done',
+          body:'In the extension Options page, choose "Pair with dashboard" and enter this code within 5 minutes:
+
+'+r.code});
+      }catch(e){ toast(e.message); }
+    };
     $('btnLogout').onclick = async () => {
       pendingAuth = null;
       authMode = 'signup';

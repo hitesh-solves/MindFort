@@ -6,7 +6,9 @@ button{margin-top:16px;padding:10px 18px;background:#e2503c;color:#fff;border:0;
 <body><h1>MindFort Web Protection</h1>
 <p>This extension enforces your MindFort rules <b>in this browser only</b>. It is not system-wide protection — other browsers and apps are unaffected.</p>
 <label>Backend API base URL</label><input id="api" placeholder="http://localhost:8080/api">
-<label>Account token</label><input id="tok" type="password" placeholder="Paste your MindFort session token">
+<label>Pairing code (easiest)</label>
+<div style="display:flex;gap:8px"><input id="pcode" placeholder="8-digit code from dashboard" style="flex:1"><button id="pair" type="button" style="margin:0;background:#2e7d32">Pair</button></div>
+<label>…or session token</label><input id="tok" type="password" placeholder="Paste your MindFort session token">
 <p><small>Get your token from the dashboard: log in, then run <code>MFAuth.token()</code> in the browser console, or copy it from Application → Local Storage.</small></p>
 <button id="save">Save &amp; sync</button><div id="st"></div>
 <script src="options.js"></script></body></html>

@@ -80,6 +80,8 @@ public class MindfortService {
     private final ExternalListService externalListService;
     private final PlatformTransactionManager transactionManager;
     private final SecureRandom random = new SecureRandom();
+    private final Map<String, long[]> pairCodes = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, String> pairUsers = new java.util.concurrent.ConcurrentHashMap<>();
 
     @Value("${mindfort.otp.expiry-minutes:15}")
     private long otpExpiryMinutes = 15;
@@ -1973,4 +1975,38 @@ public class MindfortService {
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Approval link not found."));
     }
 
+
+    // ---------- Device pairing (extension auth) ----------
+
+    private static final long PAIR_TTL_MS = 5 * 60 * 1000;
+
+    @Transactional
+    public Map<String, Object> createPairCode(AppUser user) {
+        pairCodes.values().removeIf(exp -> exp[0] < System.currentTimeMillis());
+        String code;
+        do { code = String.format("%08d", Math.abs(random.nextInt(100000000))); }
+        while (pairCodes.containsKey(code));
+        pairCodes.put(code, new long[]{System.currentTimeMillis() + PAIR_TTL_MS});
+        pairUsers.put(code, user.getId());
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("code", code);
+        res.put("expiresInSeconds", 300);
+        return res;
+    }
+
+    @Transactional
+    public Map<String, Object> redeemPairCode(String code) {
+        String c = code == null ? "" : code.trim();
+        long[] exp = pairCodes.remove(c);
+        String uid = pairUsers.remove(c);
+        if (exp == null || uid == null || exp[0] < System.currentTimeMillis()) {
+            throw new ApiException(HttpStatus.GONE, "Pairing code expired or invalid. Generate a new one.");
+        }
+        AppUser user = userRepo.findById(uid)
+                .orElseThrow(() -> new ApiException(HttpStatus.GONE, "Account no longer exists."));
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("token", createSession(user));
+        res.put("user", sanitizeUser(user));
+        return res;
+    }
 }

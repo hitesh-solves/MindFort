@@ -37,6 +37,16 @@ public class MindfortController {
         return s.isEmpty() ? fallback : s;
     }
 
+    @PostMapping("/device/pair")
+    public Map<String, Object> pair(Authentication auth) {
+        return service.createPairCode(requireUser(auth));
+    }
+
+    @PostMapping("/device/pair/redeem")
+    public Map<String, Object> pairRedeem(@RequestBody Map<String, String> body) {
+        return service.redeemPairCode(body.get("code"));
+    }
+
     @GetMapping("/health")
     public Map<String, Object> health() {
         return Map.of("status", "ok", "service", "mindfort-spring-api");

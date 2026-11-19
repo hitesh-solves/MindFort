@@ -180,7 +180,7 @@
     switch(state.partnerMode){
       case 'myself':    return gateMyself(label);
       case 'timedelay': return gateDelay(label, key);
-      case 'friend':    return gateFriend(label);
+      case 'friend':    return gateFriend(label, key);
       default: return true;
     }
   }
@@ -234,46 +234,83 @@
     }
     return false;
   }
-  async function gateFriend(label){
-    const email = state.partnerEmail;
-    const useApi = window.MFAuth && MFAuth.mode() === 'api' && MFAuth.current();
-    let f = state.pending.friend;
-    if(!f || f.label !== label || Date.now() - f.at > DELAY_MS){
-      const r = await ask({title:'Friend approval needed', ok:'Send request',
-        body:`To turn off “${label}”, ${email} must approve. MindFort will email them an approval code. Your friend replies with the code, and you enter it here.`});
-      if(!r) return false;
-      if(useApi){
-        try{
-          const res = await MFAuth.request('/accountability/friend/request', 'POST', { featureLabel: label });
-          f = state.pending.friend = { label: res.label, at: res.at };
-          save(true);
-          toast('Approval request sent');
-        }catch(err){
-          toast(err.message);
-          return false;
+  async function gateFriend(label, key){
+    const useApi = isApiAuthed();
+    const featureKey = key || 'partner';
+    if(!useApi) return true; // local mode: no enforcement anyway
+    // Ensure a trusted friend is connected; offer to invite if none.
+    try{
+      const fr = await MFAuth.request('/accountability/friends', 'GET');
+      if(!(fr.friends||[]).length){
+        const inv = await ask({title:'Connect a trusted friend', ok:'Send invite', cancelText:'Cancel',
+          body:'Friend approval requires a connected trusted friend.
+
+Enter their MindFort account email to send an invitation. They must accept it before approvals work.'});
+        if(typeof inv !== 'string') return false;
+        try{ await MFAuth.request('/accountability/friends/invite','POST',{email:inv.trim()}); }
+        catch(e){ toast(e.message); return false; }
+        toast('Invitation sent — ask your friend to accept it in their dashboard.');
+        return false;
+      }
+    }catch(e){ toast(e.message||'Could not check friends.'); return false; }
+
+    // Check status of any existing request for this feature.
+    try{
+      const st = await MFAuth.request('/accountability/friend/status','POST',{featureKey});
+      if(st.status === 'approved'){
+        const c = await MFAuth.request('/accountability/friend/consume','POST',{featureKey});
+        if(c.consumed){ toast('Friend approved — change applied.'); return true; }
+      }
+      if(st.status === 'pending'){
+        const r = await ask({title:'Waiting for friend approval', ok:'Cancel request', cancelText:'Keep waiting',
+          body:'Your trusted friend has not responded yet. The approval link in their email expires in 24 hours.'});
+        if(r){
+          try{ await MFAuth.request('/accountability/friend/request','POST',{featureLabel:label,featureKey}); }catch(_e){}
+          toast('Request cancelled');
         }
-      } else {
-        f = state.pending.friend = {code:String(Math.floor(100000 + crypto.getRandomValues(new Uint32Array(1))[0] % 900000)), label, at:Date.now()};
-        save();
+        return false;
       }
-      if(!useApi){
-        const subject = encodeURIComponent('MindFort approval request');
-        const text = encodeURIComponent(`Hi,\n\nI'm asking for your approval to turn off “${label}” in MindFort.\nIf you agree, please reply to me with this approval code: ${f.code}\n\nThanks for helping me stay focused.`);
-        location.href = `mailto:${email}?subject=${subject}&body=${text}`;
+      if(st.status === 'rejected'){
+        toast('Your trusted friend declined this request. Protection stays on.');
+        return false;
       }
-    }
-    const v = await ask({title:'Enter approval code', body:`Enter the 6-digit code ${email} sent back to approve turning off “${label}”.`, input:'Approval code', ok:'Verify'});
-    if(typeof v !== 'string') { renderBlocking(); return false; }
-    if(useApi){
-      try{
-        await MFAuth.request('/accountability/friend/verify', 'POST', { featureLabel: label, code: v.trim() });
-        state.pending.friend = null; save(true); return true;
-      }catch(err){
-        toast(err.message || 'Incorrect code. Nothing was changed.'); return false;
-      }
-    }
-    if(v.trim() === f.code){ state.pending.friend = null; save(); return true; }
-    toast('Incorrect code. Nothing was changed.'); return false;
+    }catch(e){ toast(e.message); return false; }
+
+    // No request yet: create one — the friend gets a secure emailed link.
+    try{
+      const res = await MFAuth.request('/accountability/friend/request','POST',{featureLabel:label,featureKey});
+      state.pending.friend = { label, at: Date.now() };
+      save(true); renderBlocking();
+      toast(res.message || 'Approval request sent to your trusted friend.');
+    }catch(e){ toast(e.message); }
+    return false;
+  }
+
+  /* ---------- Accountability friends (real invitation workflow) ---------- */
+  let friendsData = null;
+  async function loadFriends(){
+    const box = $('friendsBox'); if(!box) return;
+    if(!(isApiAuthed() && state.partnerMode === 'friend')){ box.innerHTML=''; friendsData=null; return; }
+    try{ friendsData = await MFAuth.request('/accountability/friends', 'GET'); }
+    catch(e){ box.innerHTML = '<div class="row"><small class="muted-t">Could not load friends: '+(e.message||'')+'</small></div>'; return; }
+    renderFriends();
+  }
+  function friendRow(html){ const d=document.createElement('div'); d.className='row frow'; d.innerHTML=html; return d; }
+  function renderFriends(){
+    const box = $('friendsBox'); if(!box || !friendsData) return;
+    box.innerHTML='';
+    const mk=(t,sub,btns)=>{ const r=friendRow(`<div class="label"><span><span class="name">${t}</span><small>${sub||''}</small></span></div>`); (btns||[]).forEach(b=>{const x=document.createElement('button');x.className='pill pill-outline';x.textContent=b.t;x.onclick=b.fn;r.append(x);}); box.append(r); };
+    (friendsData.received||[]).forEach(f=>mk('Invitation from '+f.fromEmail,'Tap accept to connect as accountability partners.',[
+      {t:'Accept',fn:async()=>{try{await MFAuth.request('/accountability/friends/'+f.id+'/accept','POST',{});toast('Connected with '+f.fromEmail);loadFriends();}catch(e){toast(e.message)}}},
+      {t:'Decline',fn:async()=>{try{await MFAuth.request('/accountability/friends/'+f.id+'/reject','POST',{});loadFriends();}catch(e){toast(e.message)}}}]));
+    (friendsData.friends||[]).forEach(f=>mk('Connected: '+f.email,'Accountability partner'+(f.direction==='sent'?' (you invited)':''),[
+      {t:'Remove',fn:async()=>{if(!(await ask({title:'Remove friend',body:'Remove '+f.email+' from your accountability friends?',ok:'Remove'})))return;try{await MFAuth.request('/accountability/friends/'+f.id,'DELETE');toast('Removed');loadFriends();}catch(e){toast(e.message)}}}]));
+    (friendsData.sent||[]).forEach(f=>mk('Invite pending: '+f.toEmail,'Waiting for them to accept.',[
+      {t:'Revoke',fn:async()=>{try{await MFAuth.request('/accountability/friends/'+f.id,'DELETE');loadFriends();}catch(e){toast(e.message)}}}]));
+    const r=friendRow('<div class="label"><span><span class="name">Invite a friend</span><small>They must have a MindFort account</small></span></div>');
+    const b=document.createElement('button');b.className='pill pill-outline';b.textContent='Invite';
+    b.onclick=async()=>{const v=await ask({title:'Invite friend',body:'Enter their MindFort account email.',input:'friend@example.com',ok:'Send invite'});if(typeof v!=='string')return;try{const res=await MFAuth.request('/accountability/friends/invite','POST',{email:v.trim()});toast(res.message||'Invitation sent');loadFriends();}catch(e){toast(e.message)}};
+    r.append(b);box.append(r);
   }
 
   /* ---------- Blocking page ---------- */
@@ -329,6 +366,7 @@
     $('partnerName').textContent = statusText;
     $('btnPartner').hidden = !m;
     const host = $('partnerOptions'); host.innerHTML = '';
+    loadFriends();
     Object.keys(MODES).forEach(k => {
       const b = document.createElement('button'); b.type = 'button'; b.className = 'opt' + (m === k ? ' on' : '');
       b.setAttribute('role','radio'); b.setAttribute('aria-checked', m === k);
@@ -954,6 +992,15 @@
     $('resetRequestForm').onsubmit = submitResetRequest;
     $('resetForm').onsubmit = submitReset;
     $('resetBack').onclick = () => { authMode = 'login'; renderAccount(); };
+    $('btnPairExt').onclick = async () => {
+      try{
+        const r = await MFAuth.request('/device/pair','POST',{});
+        await ask({title:'Connect extension', cancel:false, ok:'Done',
+          body:'In the extension Options page, choose "Pair with dashboard" and enter this code within 5 minutes:
+
+'+r.code});
+      }catch(e){ toast(e.message); }
+    };
     $('btnLogout').onclick = async () => {
       pendingAuth = null;
       authMode = 'signup';
