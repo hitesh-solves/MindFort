@@ -99,15 +99,21 @@ function evaluateUrl(payload, url, now) {
 /* Build declarativeNetRequest dynamic rules from a device-rules payload.
    Whitelist -> allow (priority 2000), block -> redirect (priority 1000). */
 const SELF_HOSTS = ['localhost','127.0.0.1','[::1]'];
-function toUrlFilter(value, wholeWord) {
-  const v = String(value).toLowerCase();
-  if(!v || v.length < 2) return null;
-  if (v.includes('.')) {
-    // domain rule
-    return '||' + v.replace(/^\.+/, '') + '^';
+function urlFilterFor(value) {
+  const v = String(value).toLowerCase().replace(/[|^*]/g, '');
+  return v.length >= 2 ? '*' + v + '*' : null;
+}
+function regexFor(value) {
+  const v = String(value).toLowerCase().replace(/[.*+?^${}()|[\]\]/g, '\$&');
+  return v.length >= 2 ? '(^|[^a-z0-9])' + v + '([^a-z0-9]|$)' : null;
+}
+function keywordCondition(r) {
+  if (r.matchWholeWord) {
+    const re = regexFor(r.value);
+    return re ? { regexFilter: re, resourceTypes: ['main_frame'] } : null;
   }
-  const esc = v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return wholeWord ? '|' + esc + '|' : '*' + esc + '*';
+  const uf = urlFilterFor(r.value);
+  return uf ? { urlFilter: uf, resourceTypes: ['main_frame'] } : null;
 }
 
 function buildDnrRules(payload, now) {
@@ -127,13 +133,10 @@ function buildDnrRules(payload, now) {
   // whitelist first (higher priority number wins in DNR)
   for (const r of details.filter(r => r.listType === 'white' && r.enabled !== false && scopeOk(r))) {
     const isDomain = String(r.value).includes('.');
-    rules.push({
-      id: id++, priority: 2000,
-      action: { type: 'allow' },
-      condition: isDomain
-        ? { requestDomains: [String(r.value).toLowerCase()], resourceTypes: ['main_frame','sub_frame'] }
-        : { regexFilter: toUrlFilter(r.value, r.matchWholeWord) || '||^invalid^', resourceTypes: ['main_frame'] }
-    });
+    const cond = isDomain
+      ? { requestDomains: [String(r.value).toLowerCase()], resourceTypes: ['main_frame','sub_frame'] }
+      : keywordCondition(r);
+    if (cond) rules.push({ id: id++, priority: 2000, action: { type: 'allow' }, condition: cond });
   }
 
   for (const r of details.filter(r => r.listType === 'block' && r.enabled !== false && scopeOk(r))
@@ -144,13 +147,11 @@ function buildDnrRules(payload, now) {
     // its category is active OR no schedule references it — simplified: apply always
     // when the category toggle is on; schedules mainly gate category domains below.
     const isDomain = String(r.value).includes('.');
-    rules.push({
-      id: id++, priority: 1000,
-      action: { type: 'redirect', redirect: { extensionPath: '/blocked.html' } },
-      condition: isDomain
-        ? { requestDomains: [String(r.value).toLowerCase()], resourceTypes: ['main_frame','sub_frame'] }
-        : { regexFilter: toUrlFilter(r.value, r.matchWholeWord) || '||^invalid^', resourceTypes: ['main_frame'] }
-    });
+    const cond = isDomain
+      ? { requestDomains: [String(r.value).toLowerCase()], resourceTypes: ['main_frame','sub_frame'] }
+      : keywordCondition(r);
+    if (cond) rules.push({ id: id++, priority: 1000,
+      action: { type: 'redirect', redirect: { extensionPath: '/blocked.html' } }, condition: cond });
   }
   return rules.slice(0, 29000); // stay under DNR dynamic rule cap
 }
