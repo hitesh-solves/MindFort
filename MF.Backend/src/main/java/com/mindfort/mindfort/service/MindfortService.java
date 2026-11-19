@@ -74,6 +74,7 @@ public class MindfortService {
     private final BlockingScheduleRepository scheduleRepo;
     private final FocusSessionRepository focusRepo;
     private final FriendInvitationRepository friendRepo;
+    private final ApprovalRequestRepository approvalRepo;
     private final PasswordEncoder passwordEncoder;
     private final EmailService emailService;
     private final ExternalListService externalListService;
@@ -116,6 +117,15 @@ public class MindfortService {
     @Value("${mindfort.reset.lock-minutes:15}")
     private long resetLockMinutes = 15;
 
+    @Value("${mindfort.approval.expiry-hours:24}")
+    private long approvalExpiryHours = 24;
+
+    @Value("${mindfort.approval.max-pending:5}")
+    private long approvalMaxPending = 5;
+
+    @Value("${mindfort.public-base-url:http://localhost:8080}")
+    private String publicBaseUrl = "http://localhost:8080";
+
     public MindfortService(
             AppUserRepository userRepo,
             UserSessionRepository sessionRepo,
@@ -126,6 +136,7 @@ public class MindfortService {
             BlockingScheduleRepository scheduleRepo,
             FocusSessionRepository focusRepo,
             FriendInvitationRepository friendRepo,
+            ApprovalRequestRepository approvalRepo,
             PasswordEncoder passwordEncoder,
             EmailService emailService,
             ExternalListService externalListService,
@@ -140,6 +151,7 @@ public class MindfortService {
         this.scheduleRepo = scheduleRepo;
         this.focusRepo = focusRepo;
         this.friendRepo = friendRepo;
+        this.approvalRepo = approvalRepo;
         this.passwordEncoder = passwordEncoder;
         this.emailService = emailService;
         this.externalListService = externalListService;
@@ -426,6 +438,7 @@ public class MindfortService {
         scheduleRepo.deleteByUserId(uid);
         ruleRepo.deleteByUserId(uid);
         friendRepo.deleteByInviterIdOrInviteeId(uid, uid);
+        approvalRepo.deleteByRequesterIdOrApproverId(uid, uid);
         prefsRepo.findById(uid).ifPresent(prefsRepo::delete);
         sessionRepo.flush();
         userRepo.deleteById(uid);
@@ -1812,4 +1825,152 @@ public class MindfortService {
         res.put("removed", true);
         return res;
     }
+
+    // ---------- Trusted-friend approval requests (secure token flow) ----------
+
+    private AppUser trustedFriend(AppUser user) {
+        for (FriendInvitation inv : friendRepo.findByStatus(FriendInvitation.Status.ACCEPTED)) {
+            if (inv.getInviter().getId().equals(user.getId())) return inv.getInvitee();
+            if (inv.getInvitee().getId().equals(user.getId())) return inv.getInviter();
+        }
+        throw new ApiException(HttpStatus.CONFLICT,
+                "No connected trusted friend. Connect one first via the Friends section.");
+    }
+
+    @Transactional
+    public Map<String, Object> requestApproval(AppUser requester, String featureLabel, String featureKey) {
+        AppUser approver = trustedFriend(requester);
+        String label = featureLabel == null ? "" : featureLabel.trim();
+        if (label.isEmpty() || label.length() > MAX_LABEL_LENGTH) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid feature label.");
+        }
+        String key = featureKey == null ? "" : featureKey.trim();
+        if (key.length() > MAX_FEATURE_KEY_LENGTH) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid feature key.");
+        }
+        if (approvalRepo.countByRequesterIdAndStatus(requester.getId(), ApprovalRequest.Status.PENDING)
+                >= approvalMaxPending) {
+            throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,
+                    "Too many pending approval requests. Wait for a response first.");
+        }
+        Instant now = Instant.now();
+        for (ApprovalRequest old : approvalRepo.findByRequesterIdAndFeatureKeyAndStatusInOrderByCreatedAtDesc(
+                requester.getId(), key, List.of(ApprovalRequest.Status.PENDING))) {
+            if (old.getExpiresAt().isAfter(now)) {
+                Map<String, Object> res = new LinkedHashMap<>();
+                res.put("pending", true);
+                res.put("expiresAt", old.getExpiresAt().toString());
+                res.put("message", "An approval request is already pending for this feature.");
+                return res;
+            }
+            old.setStatus(ApprovalRequest.Status.EXPIRED);
+            approvalRepo.save(old);
+        }
+
+        String token = generateResetToken();
+        ApprovalRequest req = new ApprovalRequest();
+        req.setRequesterId(requester.getId());
+        req.setApproverId(approver.getId());
+        req.setFeatureLabel(label);
+        req.setFeatureKey(key);
+        req.setTokenHash(hashResetToken(token));
+        req.setExpiresAt(now.plus(Math.max(1, approvalExpiryHours), ChronoUnit.HOURS));
+        approvalRepo.save(req);
+
+        String link = publicBaseUrl.replaceAll("/+$", "")
+                + "/api/accountability/approve/info?token=" + token;
+        try {
+            emailService.sendApprovalRequestEmail(approver.getEmail(), requester.getEmail(), label, link);
+        } catch (Exception ignored) { }
+
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("pending", true);
+        res.put("expiresAt", req.getExpiresAt().toString());
+        res.put("message", "Approval request sent to your trusted friend (" + approver.getEmail() + ").");
+        return res;
+    }
+
+    @Transactional(readOnly = true)
+    public Map<String, Object> approvalStatus(AppUser requester, String featureKey) {
+        String key = featureKey == null ? "" : featureKey.trim();
+        Instant now = Instant.now();
+        List<ApprovalRequest> reqs = approvalRepo
+                .findByRequesterIdAndFeatureKeyAndStatusInOrderByCreatedAtDesc(
+                        requester.getId(), key,
+                        List.of(ApprovalRequest.Status.PENDING, ApprovalRequest.Status.APPROVED,
+                                ApprovalRequest.Status.REJECTED));
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("status", "none");
+        for (ApprovalRequest r : reqs) {
+            if (r.getStatus() == ApprovalRequest.Status.PENDING
+                    && (!r.getExpiresAt().isAfter(now))) {
+                continue;
+            }
+            res.put("status", r.getStatus().name().toLowerCase());
+            res.put("expiresAt", r.getExpiresAt().toString());
+            break;
+        }
+        return res;
+    }
+
+    @Transactional(readOnly = true)
+    public Map<String, Object> approvalInfo(String token) {
+        ApprovalRequest req = findByToken(token);
+        if (req.getStatus() != ApprovalRequest.Status.PENDING
+                || !req.getExpiresAt().isAfter(Instant.now())) {
+            throw new ApiException(HttpStatus.GONE, "This approval link is no longer valid.");
+        }
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("featureLabel", req.getFeatureLabel());
+        res.put("requesterEmail", userRepo.findById(req.getRequesterId()).map(AppUser::getEmail).orElse("unknown"));
+        res.put("expiresAt", req.getExpiresAt().toString());
+        res.put("status", "pending");
+        return res;
+    }
+
+    @Transactional
+    public Map<String, Object> respondToApproval(String token, boolean approve) {
+        ApprovalRequest req = findByToken(token);
+        if (req.getStatus() != ApprovalRequest.Status.PENDING
+                || !req.getExpiresAt().isAfter(Instant.now())) {
+            throw new ApiException(HttpStatus.GONE, "This approval link is no longer valid.");
+        }
+        AppUser requester = userRepo.findById(req.getRequesterId())
+                .orElseThrow(() -> new ApiException(HttpStatus.GONE, "Request no longer valid."));
+        trustedFriend(requester);
+        req.setStatus(approve ? ApprovalRequest.Status.APPROVED : ApprovalRequest.Status.REJECTED);
+        req.setRespondedAt(Instant.now());
+        approvalRepo.save(req);
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("decision", approve ? "approved" : "rejected");
+        res.put("featureLabel", req.getFeatureLabel());
+        return res;
+    }
+
+    @Transactional
+    public boolean consumeApproval(AppUser requester, String featureKey) {
+        String key = featureKey == null ? "" : featureKey.trim();
+        for (ApprovalRequest r : approvalRepo
+                .findByRequesterIdAndFeatureKeyAndStatusInOrderByCreatedAtDesc(
+                        requester.getId(), key, List.of(ApprovalRequest.Status.APPROVED))) {
+            if (r.getExpiresAt().isAfter(Instant.now())) {
+                r.setStatus(ApprovalRequest.Status.CONSUMED);
+                approvalRepo.save(r);
+                return true;
+            }
+            r.setStatus(ApprovalRequest.Status.EXPIRED);
+            approvalRepo.save(r);
+        }
+        return false;
+    }
+
+    private ApprovalRequest findByToken(String token) {
+        String t = token == null ? "" : token.trim();
+        if (t.isEmpty() || t.length() > 200) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid approval token.");
+        }
+        return approvalRepo.findByTokenHash(hashResetToken(t))
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Approval link not found."));
+    }
+
 }

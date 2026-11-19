@@ -2,11 +2,41 @@
   "manifest_version": 3,
   "name": "MindFort Web Protection",
   "version": "0.1.0",
-  "description": "Enforces your MindFort blocking rules in this browser. Browser-level protection only — not system-wide.",
-  "permissions": ["storage", "alarms", "declarativeNetRequest", "tabs"],
-  "host_permissions": ["<all_urls>"],
-  "background": { "service_worker": "background.js" },
-  "action": { "default_popup": "popup.html", "default_title": "MindFort" },
+  "description": "Enforces your MindFort blocking rules in this browser. Browser-level protection only \u00e2\u20ac\u201d not system-wide.",
+  "permissions": [
+    "storage",
+    "alarms",
+    "declarativeNetRequest",
+    "tabs"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "MindFort"
+  },
   "options_page": "options.html",
-  "declarative_net_request": { "rule_resources": [] }
+  "declarative_net_request": {
+    "rule_resources": []
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "*://www.google.com/search*",
+        "*://google.com/search*",
+        "*://www.bing.com/search*",
+        "*://bing.com/search*",
+        "*://duckduckgo.com/*",
+        "*://search.yahoo.com/search*"
+      ],
+      "js": [
+        "content.js"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
 }

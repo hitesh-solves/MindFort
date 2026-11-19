@@ -81,7 +81,8 @@ public class SecurityConfig {
                 .requestMatchers(
                     "/", "/index.html", "/css/**", "/js/**", "/favicon.ico",
                     "/api/health", "/api/auth/signup", "/api/auth/login",
-                    "/api/auth/otp-policy", "/api/auth/forgot-password", "/api/auth/reset-password"
+                    "/api/auth/otp-policy", "/api/auth/forgot-password", "/api/auth/reset-password",
+                    "/api/accountability/approve/info", "/api/accountability/approve"
                 ).permitAll()
                 .requestMatchers("/h2-console/**").denyAll()
                 .requestMatchers("/api/**").authenticated()

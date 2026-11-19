@@ -69,6 +69,15 @@ public class EmailService {
                 "MindFort friend invitation from " + inviterEmail, text);
     }
 
+    public boolean sendApprovalRequestEmail(String approverEmail, String requesterEmail,
+                                            String featureLabel, String link) {
+        String text = requesterEmail + " is asking for your approval to turn off \"" + featureLabel
+                + "\" in MindFort.\n\nReview and approve or decline here:\n" + link
+                + "\n\nThis link expires in 24 hours and can only be used once.";
+        return sendMime("approval request email", approverEmail,
+                "MindFort approval request from " + requesterEmail, text);
+    }
+
     private boolean sendMime(String purpose, String toEmail, String subject, String text) {
         if (!isSmtpConfigured() || mailSender == null) {
             smtpDiagnosticService.recordDelivery(SmtpStatus.NOT_CONFIGURED);

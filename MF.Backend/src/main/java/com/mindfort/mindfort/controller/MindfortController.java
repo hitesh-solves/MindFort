@@ -196,12 +196,31 @@ public class MindfortController {
 
     @PostMapping("/accountability/friend/request")
     public Map<String, Object> friendRequest(Authentication auth, @RequestBody Map<String, String> body) {
-        return service.requestFriendApproval(requireUser(auth), body.get("featureLabel"));
+        return service.requestApproval(requireUser(auth), body.get("featureLabel"), body.get("featureKey"));
     }
 
-    @PostMapping("/accountability/friend/verify")
-    public Map<String, Object> friendVerify(Authentication auth, @RequestBody Map<String, String> body) {
-        return service.verifyFriendApproval(requireUser(auth), body.get("code"), body.get("featureLabel"));
+    @PostMapping("/accountability/friend/status")
+    public Map<String, Object> friendStatus(Authentication auth, @RequestBody Map<String, String> body) {
+        return service.approvalStatus(requireUser(auth), body.get("featureKey"));
+    }
+
+    @PostMapping("/accountability/friend/consume")
+    public Map<String, Object> friendConsume(Authentication auth, @RequestBody Map<String, String> body) {
+        Map<String, Object> res = new java.util.LinkedHashMap<>();
+        res.put("consumed", service.consumeApproval(requireUser(auth), body.get("featureKey")));
+        return res;
+    }
+
+    // Public approval-link endpoints: the emailed token is the credential.
+    @GetMapping("/accountability/approve/info")
+    public Map<String, Object> approveInfo(@RequestParam String token) {
+        return service.approvalInfo(token);
+    }
+
+    @PostMapping("/accountability/approve")
+    public Map<String, Object> approveRespond(@RequestBody Map<String, String> body) {
+        return service.respondToApproval(body.get("token"),
+                "approve".equalsIgnoreCase(body.get("decision")));
     }
 
     @PostMapping("/accountability/delay/start")

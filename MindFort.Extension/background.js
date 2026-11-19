@@ -30,6 +30,7 @@ async function rebuildRules(payload, source) {
     removeRuleIds: existing.map(r => r.id),
     addRules: dnr
   });
+  await chrome.storage.local.set({ mf_rules_payload: payload });
   const state = {
     lastSyncAt: Date.now(),
     lastSyncOk: true,
