@@ -1,0 +1,216 @@
+package com.mindfort.mindfort.controller;
+
+import com.mindfort.mindfort.entity.AppUser;
+import com.mindfort.mindfort.service.ApiException;
+import com.mindfort.mindfort.service.MindfortService;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.security.core.Authentication;
+import org.springframework.web.bind.annotation.*;
+
+import java.util.Collections;
+import java.util.List;
+import java.util.Map;
+
+@RestController
+@RequestMapping("/api")
+public class MindfortController {
+
+    private final MindfortService service;
+
+    public MindfortController(MindfortService service) {
+        this.service = service;
+    }
+
+    private AppUser requireUser(Authentication auth) {
+        if (auth == null || !(auth.getPrincipal() instanceof AppUser user)) {
+            throw new ApiException(HttpStatus.UNAUTHORIZED, "Authentication required.");
+        }
+        return user;
+    }
+
+    private static String stringValue(Object value, String fallback) {
+        if (value == null) {
+            return fallback;
+        }
+        String s = String.valueOf(value).trim();
+        return s.isEmpty() ? fallback : s;
+    }
+
+    @GetMapping("/health")
+    public Map<String, Object> health() {
+        return Map.of("status", "ok", "service", "mindfort-spring-api");
+    }
+
+    @GetMapping("/device/rules")
+    public Map<String, Object> getDeviceRules(Authentication auth) {
+        return service.getDeviceRules(requireUser(auth));
+    }
+
+    @GetMapping("/user/data")
+    public Map<String, Object> getUserData(Authentication auth) {
+        return service.getUserData(requireUser(auth));
+    }
+
+    @PutMapping("/user/data")
+    public Map<String, Object> saveUserData(Authentication auth, @RequestBody Map<String, Object> body) {
+        return service.saveUserData(requireUser(auth), body);
+    }
+
+    @GetMapping("/settings")
+    public Map<String, Object> getSettings(Authentication auth) {
+        return service.getSettings(requireUser(auth));
+    }
+
+    @PutMapping("/settings")
+    public Map<String, Object> updateSettings(Authentication auth, @RequestBody Map<String, Object> body) {
+        return service.updateSettings(requireUser(auth), body);
+    }
+
+    @GetMapping("/blocklist")
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> getBlocklist(
+            Authentication auth,
+            @RequestParam(required = false) String listType,
+            @RequestParam(required = false) String itemType
+    ) {
+        Map<String, Object> lists = service.getLists(requireUser(auth));
+        if (listType != null && !listType.isBlank()) {
+            String lk = listType.trim().toLowerCase();
+            if (!"block".equals(lk) && !"white".equals(lk)) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "listType must be block or white.");
+            }
+            Map<String, Object> sub = (Map<String, Object>) lists.get(lk);
+            if (itemType != null && !itemType.isBlank()) {
+                String ik = itemType.trim().toLowerCase();
+                if ("app".equals(ik)) ik = "apps";
+                if ("site".equals(ik)) ik = "sites";
+                if (!"apps".equals(ik) && !"sites".equals(ik)) {
+                    throw new ApiException(HttpStatus.BAD_REQUEST, "itemType must be apps or sites.");
+                }
+                return Map.of("items", sub.get(ik));
+            }
+            return sub;
+        }
+        return lists;
+    }
+
+    @PostMapping("/blocklist")
+    public ResponseEntity<Map<String, Object>> addBlockRule(Authentication auth, @RequestBody Map<String, Object> body) {
+        Map<String, Object> res = service.addBlockRule(
+                requireUser(auth),
+                stringValue(body.get("listType"), "block"),
+                stringValue(body.get("itemType"), "sites"),
+                stringValue(body.get("value"), null),
+                stringValue(body.get("category"), null),
+                body
+        );
+        return ResponseEntity.status(HttpStatus.CREATED).body(res);
+    }
+
+    @PutMapping("/blocklist")
+    public Map<String, Object> updateBlockRule(Authentication auth, @RequestBody Map<String, Object> body) {
+        return service.updateBlockRule(
+                requireUser(auth),
+                stringValue(body.get("listType"), "block"),
+                stringValue(body.get("itemType"), "sites"),
+                stringValue(body.get("oldValue"), null),
+                stringValue(body.get("newValue"), null),
+                body
+        );
+    }
+
+    @DeleteMapping("/blocklist")
+    public Map<String, Object> deleteBlockRule(
+            Authentication auth,
+            @RequestParam(required = false) String listType,
+            @RequestParam(required = false) String itemType,
+            @RequestParam(required = false) String value,
+            @RequestBody(required = false) Map<String, String> body
+    ) {
+        String lt = listType != null ? listType : (body != null ? body.get("listType") : null);
+        String it = itemType != null ? itemType : (body != null ? body.get("itemType") : null);
+        String val = value != null ? value : (body != null ? body.get("value") : null);
+        return service.removeBlockRule(requireUser(auth), lt, it, val);
+    }
+
+    @PostMapping("/rules/evaluate")
+    public Map<String, Object> evaluateRule(Authentication auth, @RequestBody Map<String, String> body) {
+        return service.evaluateTarget(requireUser(auth), body.get("target"), body.get("type"));
+    }
+
+    @GetMapping("/schedules")
+    public List<Map<String, Object>> getSchedules(Authentication auth) {
+        return service.getSchedules(requireUser(auth));
+    }
+
+    @PostMapping("/schedules")
+    public ResponseEntity<Map<String, Object>> createSchedule(Authentication auth, @RequestBody Map<String, Object> body) {
+        return ResponseEntity.status(HttpStatus.CREATED).body(service.createSchedule(requireUser(auth), body));
+    }
+
+    @PutMapping("/schedules/{id}")
+    public Map<String, Object> updateSchedule(
+            Authentication auth,
+            @PathVariable String id,
+            @RequestBody Map<String, Object> body
+    ) {
+        return service.updateSchedule(requireUser(auth), id, body);
+    }
+
+    @DeleteMapping("/schedules/{id}")
+    public Map<String, Object> deleteSchedule(Authentication auth, @PathVariable String id) {
+        service.deleteSchedule(requireUser(auth), id);
+        return Map.of("deleted", true);
+    }
+
+    @GetMapping("/focus")
+    public Map<String, Object> getFocus(Authentication auth) {
+        Map<String, Object> active = service.getActiveFocus(requireUser(auth));
+        return active == null ? Collections.singletonMap("focus", null) : Map.of("focus", active);
+    }
+
+    @PostMapping("/focus/start")
+    public ResponseEntity<Map<String, Object>> startFocus(Authentication auth, @RequestBody Map<String, Object> body) {
+        Object rawMins = body.get("durationMinutes");
+        int mins;
+        if (rawMins instanceof Number n) {
+            mins = n.intValue();
+        } else if (rawMins != null) {
+            try {
+                mins = Integer.parseInt(String.valueOf(rawMins).trim());
+            } catch (NumberFormatException ex) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "Duration must be a whole number between 1 and 240.");
+            }
+        } else {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "durationMinutes is required.");
+        }
+        return ResponseEntity.status(HttpStatus.CREATED).body(Map.of("focus", service.startFocus(requireUser(auth), mins)));
+    }
+
+    @PostMapping("/focus/stop")
+    public Map<String, Object> stopFocus(Authentication auth) {
+        service.stopFocus(requireUser(auth));
+        return Collections.singletonMap("focus", null);
+    }
+
+    @PostMapping("/accountability/friend/request")
+    public Map<String, Object> friendRequest(Authentication auth, @RequestBody Map<String, String> body) {
+        return service.requestFriendApproval(requireUser(auth), body.get("featureLabel"));
+    }
+
+    @PostMapping("/accountability/friend/verify")
+    public Map<String, Object> friendVerify(Authentication auth, @RequestBody Map<String, String> body) {
+        return service.verifyFriendApproval(requireUser(auth), body.get("code"), body.get("featureLabel"));
+    }
+
+    @PostMapping("/accountability/delay/start")
+    public Map<String, Object> startDelay(Authentication auth, @RequestBody Map<String, String> body) {
+        return service.startDelay(requireUser(auth), body.get("featureKey"));
+    }
+
+    @PostMapping("/accountability/delay/cancel")
+    public Map<String, Object> cancelDelay(Authentication auth, @RequestBody Map<String, String> body) {
+        return service.cancelDelay(requireUser(auth), body.get("featureKey"));
+    }
+}

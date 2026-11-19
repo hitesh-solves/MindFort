@@ -1,0 +1,22 @@
+# Build output
+MF.Backend/target/
+**/target/
+
+# Runtime data & secrets — never commit
+MF.Backend/data/
+**/.env
+**/.env.local
+**/*.local
+
+# Node preview (optional static server)
+node_modules/
+
+# OS / IDE noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.iml
+
+# Local backups stay on disk, not in git
+backups/

@@ -1,0 +1,560 @@
+package com.mindfort.mindfort;
+
+import com.mindfort.mindfort.entity.AppUser;
+import com.mindfort.mindfort.entity.EmailOtp;
+import com.mindfort.mindfort.entity.PasswordResetToken;
+import com.mindfort.mindfort.entity.UserSession;
+import com.mindfort.mindfort.repository.AppUserRepository;
+import com.mindfort.mindfort.repository.EmailOtpRepository;
+import com.mindfort.mindfort.repository.PasswordResetTokenRepository;
+import com.mindfort.mindfort.repository.UserSessionRepository;
+import com.mindfort.mindfort.service.ApiException;
+import com.mindfort.mindfort.service.EmailService;
+import com.mindfort.mindfort.service.MindfortService;
+import com.mindfort.mindfort.service.SessionCleanupService;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.HttpStatus;
+import org.springframework.mock.web.MockHttpServletRequest;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.web.cors.CorsConfiguration;
+import org.springframework.web.cors.CorsConfigurationSource;
+
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.atomic.AtomicReference;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doAnswer;
+import static org.mockito.Mockito.doReturn;
+import static org.mockito.Mockito.reset;
+
+@SpringBootTest
+class MindfortApplicationTests {
+
+	@Autowired
+	private MindfortService service;
+
+	@Autowired
+	private AppUserRepository userRepository;
+
+	@Autowired
+	private EmailOtpRepository otpRepository;
+
+	@Autowired
+	private PasswordResetTokenRepository resetRepository;
+
+	@Autowired
+	private UserSessionRepository sessionRepository;
+
+	@Autowired
+	private SessionCleanupService cleanupService;
+
+	@Autowired
+	private CorsConfigurationSource corsConfigurationSource;
+
+	@Autowired
+	private PasswordEncoder passwordEncoder;
+
+	@MockitoSpyBean
+	private EmailService emailService;
+
+	@BeforeEach
+	void resetMailSpy() {
+		reset(emailService);
+	}
+
+	private AppUser createVerifiedUser(String prefix) {
+		String email = prefix + "-" + System.nanoTime() + "@example.com";
+		AtomicReference<String> otp = new AtomicReference<>();
+		doAnswer(invocation -> {
+			otp.set(invocation.getArgument(1));
+			return true;
+		}).when(emailService).sendOtpEmail(anyString(), anyString());
+		service.signup(email, "SecurePass123!");
+		AppUser user = userRepository.findByEmail(email).orElseThrow();
+		service.verifyOtp(user, otp.get());
+		return userRepository.findByEmail(email).orElseThrow();
+	}
+
+	private String requestPasswordReset(AppUser user) {
+		AtomicReference<String> token = new AtomicReference<>();
+		doReturn(true).when(emailService).isSmtpConfigured();
+		doAnswer(invocation -> {
+			token.set(invocation.getArgument(1));
+			return true;
+		}).when(emailService).sendPasswordResetEmail(anyString(), anyString(), anyLong());
+		Map<String, Object> response = service.forgotPassword(user.getEmail());
+		assertEquals(true, response.get("deliveryConfigured"));
+		assertNotNull(token.get());
+		assertFalse(response.toString().contains(token.get()));
+		return token.get();
+	}
+
+	@Test
+	void contextLoads() {
+		assertNotNull(service);
+	}
+
+	@Test
+	@SuppressWarnings("unchecked")
+	void fullUserLifecycleAndBlockingRulesPersistInH2() {
+		String email = "test-" + System.nanoTime() + "@example.com";
+		AtomicReference<String> capturedOtp = new AtomicReference<>();
+		doAnswer(invocation -> {
+			capturedOtp.set(invocation.getArgument(1));
+			return true;
+		}).when(emailService).sendOtpEmail(anyString(), anyString());
+
+		Map<String, Object> signup = service.signup(email, "SecurePass123!");
+		assertNotNull(signup.get("token"));
+		assertFalse(signup.containsKey("devOtp"));
+		assertEquals(true, signup.get("otpSent"));
+		assertEquals(true, signup.get("verificationRequired"));
+
+		String otp = capturedOtp.get();
+		assertNotNull(otp);
+
+		AppUser user = userRepository.findByEmail(email).orElseThrow();
+		assertNotEquals("SecurePass123!", user.getPasswordHash());
+		assertTrue(passwordEncoder.matches("SecurePass123!", user.getPasswordHash()));
+
+		Map<String, Object> verified = service.verifyOtp(user, otp);
+		assertEquals(true, verified.get("verified"));
+
+		user = userRepository.findByEmail(email).orElseThrow();
+		assertTrue(user.isEmailVerified());
+
+		Map<String, Object> login = service.login(email, "SecurePass123!");
+		assertNotNull(login.get("token"));
+
+		assertThrows(ApiException.class, () -> service.login(email, "WrongPass123!"));
+
+		Map<String, Object> resent = service.sendOtp(user);
+		assertFalse(resent.containsKey("devOtp"));
+		assertEquals(true, resent.get("sent"));
+
+		String failedEmail = "test-fail-" + System.nanoTime() + "@example.com";
+		doReturn(false).when(emailService).sendOtpEmail(anyString(), anyString());
+		Map<String, Object> failedSignup = service.signup(failedEmail, "SecurePass123!");
+		assertFalse(failedSignup.containsKey("devOtp"));
+		assertEquals(false, failedSignup.get("otpSent"));
+		userRepository.findByEmail(failedEmail).ifPresent(service::deleteAccount);
+
+		service.saveUserData(user, Map.of(
+				"toggles", Map.of("shorts", true, "adult", true),
+				"partnerMode", "friend",
+				"partnerEmail", "partner@example.com",
+				"screen", Map.of("msg", "Stay focused", "count", 5, "redirect", "https://example.com")
+		));
+
+		service.addBlockRule(user, "block", "sites", "reddit.com", null);
+		service.addBlockRule(user, "block", "sites", "gambling", null);
+		service.addBlockRule(user, "white", "sites", "docs.reddit.com", null);
+		service.updateBlockRule(user, "block", "sites", "gambling", "casino");
+
+		assertEquals(true, service.evaluateTarget(user, "https://www.reddit.com/r/all", "site").get("blocked"));
+		assertEquals(true, service.evaluateTarget(user, "https://news.org/casino-guide", "site").get("blocked"));
+		assertEquals(false, service.evaluateTarget(user, "https://docs.reddit.com/start", "site").get("blocked"));
+		assertEquals(true, service.evaluateTarget(user, "https://youtube.com/shorts/xyz", "site").get("blocked"));
+
+		Map<String, Object> sched = service.createSchedule(user, Map.of(
+				"name", "Deep Work",
+				"startTime", "09:00",
+				"endTime", "17:00",
+				"daysOfWeek", List.of("MON", "TUE", "WED", "THU", "FRI")
+		));
+		assertNotNull(sched.get("id"));
+		assertEquals(1, service.getSchedules(user).size());
+
+		Map<String, Object> focus = service.startFocus(user, 25);
+		assertEquals(25, focus.get("durationMinutes"));
+		assertNotNull(service.getActiveFocus(user));
+		service.stopFocus(user);
+		assertNull(service.getActiveFocus(user));
+
+		service.saveUserData(user, Map.of("pending", Map.of("friend",
+				Map.of("code", "999999", "label", "Forged", "at", System.currentTimeMillis()))));
+		Map<String, Object> pending = (Map<String, Object>) service.getSettings(user).get("pending");
+		assertNull(pending.get("friend"));
+
+		AtomicReference<String> capturedFriendCode = new AtomicReference<>();
+		doAnswer(invocation -> {
+			capturedFriendCode.set(invocation.getArgument(3));
+			return true;
+		}).when(emailService).sendFriendApprovalEmail(anyString(), anyString(), anyString(), anyString());
+
+		Map<String, Object> req = service.requestFriendApproval(user, "Block adult content");
+		assertFalse(req.containsKey("code"));
+		Map<String, Object> responsePending = (Map<String, Object>) service.getSettings(user).get("pending");
+		Map<String, Object> responseFriend = (Map<String, Object>) responsePending.get("friend");
+		assertNotNull(responseFriend);
+		assertFalse(responseFriend.containsKey("code"));
+		assertEquals("Block adult content", responseFriend.get("label"));
+		String friendCode = capturedFriendCode.get();
+		assertNotNull(friendCode);
+		Map<String, Object> approved = service.verifyFriendApproval(user, friendCode);
+		assertEquals(true, approved.get("approved"));
+
+		service.deleteAccount(user);
+		assertTrue(userRepository.findByEmail(email).isEmpty());
+	}
+
+	@Test
+	void otpCooldownAndAttemptLimitsAreEnforced() {
+		String email = "otp-limit-" + System.nanoTime() + "@example.com";
+		AtomicReference<String> capturedOtp = new AtomicReference<>();
+		doAnswer(invocation -> {
+			capturedOtp.set(invocation.getArgument(1));
+			return true;
+		}).when(emailService).sendOtpEmail(anyString(), anyString());
+
+		service.signup(email, "SecurePass123!");
+		AppUser user = userRepository.findByEmail(email).orElseThrow();
+
+		ApiException cooldown = assertThrows(ApiException.class, () -> service.sendOtp(user));
+		assertEquals(HttpStatus.TOO_MANY_REQUESTS, cooldown.getStatus());
+		assertTrue(cooldown.getMessage().contains("wait"));
+
+		String wrong = "000000";
+		for (int i = 0; i < 4; i++) {
+			ApiException incorrect = assertThrows(ApiException.class, () -> service.verifyOtp(user, wrong));
+			assertEquals(HttpStatus.BAD_REQUEST, incorrect.getStatus());
+		}
+		ApiException locked = assertThrows(ApiException.class, () -> service.verifyOtp(user, wrong));
+		assertEquals(HttpStatus.TOO_MANY_REQUESTS, locked.getStatus());
+
+		EmailOtp record = otpRepository.findByEmail(email).orElseThrow();
+		assertNotNull(record.getLockedUntil());
+		record.setLastSentAt(Instant.now().minus(5, ChronoUnit.MINUTES));
+		otpRepository.save(record);
+
+		ApiException stillLocked = assertThrows(ApiException.class, () -> service.sendOtp(user));
+		assertEquals(HttpStatus.TOO_MANY_REQUESTS, stillLocked.getStatus());
+
+		record = otpRepository.findByEmail(email).orElseThrow();
+		record.setLockedUntil(Instant.now().minusSeconds(1));
+		otpRepository.save(record);
+
+		Map<String, Object> verified = service.verifyOtp(user, capturedOtp.get());
+		assertEquals(true, verified.get("verified"));
+		assertTrue(otpRepository.findByEmail(email).isEmpty());
+
+		service.deleteAccount(user);
+	}
+
+	@Test
+	void expiredOtpCannotBeUsedAndNewOtpInvalidatesPrevious() {
+		String email = "otp-expiry-" + System.nanoTime() + "@example.com";
+		AtomicReference<String> capturedOtp = new AtomicReference<>();
+		doAnswer(invocation -> {
+			capturedOtp.set(invocation.getArgument(1));
+			return true;
+		}).when(emailService).sendOtpEmail(anyString(), anyString());
+
+		service.signup(email, "SecurePass123!");
+		AppUser user = userRepository.findByEmail(email).orElseThrow();
+		String firstOtp = capturedOtp.get();
+
+		EmailOtp record = otpRepository.findByEmail(email).orElseThrow();
+		record.setExpiresAt(Instant.now().minusSeconds(1));
+		otpRepository.save(record);
+
+		ApiException expired = assertThrows(ApiException.class, () -> service.verifyOtp(user, firstOtp));
+		assertEquals(HttpStatus.BAD_REQUEST, expired.getStatus());
+		assertTrue(otpRepository.findByEmail(email).isEmpty());
+
+		service.sendOtp(user);
+		String secondOtp = capturedOtp.get();
+		if (secondOtp.equals(firstOtp)) {
+			record = otpRepository.findByEmail(email).orElseThrow();
+			record.setLastSentAt(Instant.now().minus(5, ChronoUnit.MINUTES));
+			otpRepository.save(record);
+			service.sendOtp(user);
+			secondOtp = capturedOtp.get();
+		}
+		assertNotEquals(firstOtp, secondOtp);
+
+		ApiException oldCode = assertThrows(ApiException.class, () -> service.verifyOtp(user, firstOtp));
+		assertEquals(HttpStatus.BAD_REQUEST, oldCode.getStatus());
+
+		Map<String, Object> verified = service.verifyOtp(user, secondOtp);
+		assertEquals(true, verified.get("verified"));
+		assertTrue(otpRepository.findByEmail(email).isEmpty());
+
+		service.deleteAccount(user);
+	}
+
+	@Test
+	void adultCategoryBlockingWorksAndWhitelistStillWins() {
+		String email = "adult-" + System.nanoTime() + "@example.com";
+		AtomicReference<String> capturedOtp = new AtomicReference<>();
+		doAnswer(invocation -> {
+			capturedOtp.set(invocation.getArgument(1));
+			return true;
+		}).when(emailService).sendOtpEmail(anyString(), anyString());
+
+		service.signup(email, "SecurePass123!");
+		AppUser user = userRepository.findByEmail(email).orElseThrow();
+		service.verifyOtp(user, capturedOtp.get());
+		user = userRepository.findByEmail(email).orElseThrow();
+
+		String adultUrl = "https://www.pornhub.com/view_video.php?viewkey=1";
+		service.saveUserData(user, Map.of("toggles", Map.of("adult", true)));
+		Map<String, Object> blocked = service.evaluateTarget(user, adultUrl, "site");
+		assertEquals(true, blocked.get("blocked"));
+		assertEquals("category_adult", blocked.get("reason"));
+
+		service.saveUserData(user, Map.of("toggles", Map.of("adult", false)));
+		Map<String, Object> allowed = service.evaluateTarget(user, adultUrl, "site");
+		assertEquals(false, allowed.get("blocked"));
+
+		service.saveUserData(user, Map.of("toggles", Map.of("adult", true)));
+		service.addBlockRule(user, "white", "sites", "pornhub.com", null);
+		Map<String, Object> whitelisted = service.evaluateTarget(user, adultUrl, "site");
+		assertEquals(false, whitelisted.get("blocked"));
+		assertEquals("whitelisted_site", whitelisted.get("reason"));
+
+		service.deleteAccount(user);
+	}
+
+	@Test
+	void expiredSessionCleanupRemovesOnlyExpiredSessions() {
+		String email = "session-" + System.nanoTime() + "@example.com";
+		doReturn(true).when(emailService).sendOtpEmail(anyString(), anyString());
+
+		Map<String, Object> signup = service.signup(email, "SecurePass123!");
+		String token = (String) signup.get("token");
+		AppUser user = userRepository.findByEmail(email).orElseThrow();
+		assertTrue(sessionRepository.findByTokenAndExpiresAtAfter(token, Instant.now()).isPresent());
+
+		String expiredToken = "expired-" + System.nanoTime();
+		UserSession expired = new UserSession();
+		expired.setToken(expiredToken);
+		expired.setUser(user);
+		expired.setExpiresAt(Instant.now().minus(1, ChronoUnit.MINUTES));
+		sessionRepository.save(expired);
+
+		long deleted = cleanupService.cleanupExpiredSessions();
+		assertTrue(deleted >= 1);
+		assertTrue(sessionRepository.findById(expiredToken).isEmpty());
+		assertTrue(sessionRepository.findByTokenAndExpiresAtAfter(token, Instant.now()).isPresent());
+
+		service.deleteAccount(user);
+	}
+
+	@Test
+	void corsConfigurationUsesConfiguredOrigins() {
+		MockHttpServletRequest request = new MockHttpServletRequest();
+		request.setRequestURI("/api/health");
+		request.setServletPath("/api/health");
+		CorsConfiguration config = corsConfigurationSource.getCorsConfiguration(request);
+		assertNotNull(config);
+		assertTrue(config.getAllowedOriginPatterns().contains("http://localhost:3000"));
+		assertTrue(config.getAllowedOriginPatterns().contains("http://127.0.0.1:3000"));
+		assertFalse(config.getAllowedOriginPatterns().contains("*"));
+	}
+
+	@Test
+	void invalidInputsReturnBadRequest() {
+		ApiException badEmail = assertThrows(ApiException.class,
+				() -> service.signup("not-an-email", "SecurePass123!"));
+		assertEquals(HttpStatus.BAD_REQUEST, badEmail.getStatus());
+
+		ApiException shortPassword = assertThrows(ApiException.class,
+				() -> service.signup("short-" + System.nanoTime() + "@example.com", "short"));
+		assertEquals(HttpStatus.BAD_REQUEST, shortPassword.getStatus());
+
+		ApiException longPassword = assertThrows(ApiException.class,
+				() -> service.signup("long-" + System.nanoTime() + "@example.com", "a".repeat(129)));
+		assertEquals(HttpStatus.BAD_REQUEST, longPassword.getStatus());
+
+		ApiException longEmail = assertThrows(ApiException.class,
+				() -> service.signup("a".repeat(250) + "@example.com", "SecurePass123!"));
+		assertEquals(HttpStatus.BAD_REQUEST, longEmail.getStatus());
+
+		String email = "invalid-" + System.nanoTime() + "@example.com";
+		Map<String, Object> signup = service.signup(email, "SecurePass123!");
+		AppUser user = userRepository.findByEmail(email).orElseThrow();
+		assertNotNull(signup.get("token"));
+
+		assertEquals(HttpStatus.BAD_REQUEST, assertThrows(ApiException.class,
+				() -> service.addBlockRule(user, "block", "sites", "   ", null)).getStatus());
+		assertEquals(HttpStatus.BAD_REQUEST, assertThrows(ApiException.class,
+				() -> service.createSchedule(user, Map.of(
+						"name", "Bad time", "startTime", "25:00", "endTime", "17:00"))).getStatus());
+		assertEquals(HttpStatus.BAD_REQUEST, assertThrows(ApiException.class,
+				() -> service.startFocus(user, 0)).getStatus());
+		assertEquals(HttpStatus.BAD_REQUEST, assertThrows(ApiException.class,
+				() -> service.requestFriendApproval(user, "  ")).getStatus());
+
+		service.deleteAccount(user);
+	}
+
+	@Test
+	void signupSmtpFailureDoesNotPretendOtpWasSent() {
+		String email = "signup-fail-" + System.nanoTime() + "@example.com";
+		doReturn(false).when(emailService).sendOtpEmail(anyString(), anyString());
+
+		Map<String, Object> response = service.signup(email, "SecurePass123!");
+		assertEquals(false, response.get("otpSent"));
+		assertEquals(true, response.get("verificationRequired"));
+		assertTrue(String.valueOf(response.get("message")).contains("could not be sent"));
+		assertFalse(response.toString().contains("devOtp"));
+		assertFalse(userRepository.findByEmail(email).orElseThrow().isEmailVerified());
+		service.deleteAccount(userRepository.findByEmail(email).orElseThrow());
+	}
+
+	@Test
+	void forgotPasswordStoresOnlyTokenHashAndKeepsGenericResponse() {
+		AppUser user = createVerifiedUser("reset-hash");
+		String oldHash = user.getPasswordHash();
+		String token = requestPasswordReset(user);
+
+		PasswordResetToken record = resetRepository.findByEmail(user.getEmail()).orElseThrow();
+		assertNotEquals(token, record.getTokenHash());
+		assertEquals(64, record.getTokenHash().length());
+		assertNotNull(record.getExpiresAt());
+		assertTrue(record.getExpiresAt().isAfter(Instant.now()));
+		assertEquals(user.getId(), record.getUserId());
+
+		AppUser after = userRepository.findByEmail(user.getEmail()).orElseThrow();
+		assertEquals(oldHash, after.getPasswordHash());
+		service.deleteAccount(after);
+	}
+
+	@Test
+	void forgotPasswordIsGenericForUnknownEmailAndReportsMissingSmtp() {
+		doReturn(false).when(emailService).isSmtpConfigured();
+		String unconfiguredEmail = "no-smtp-" + System.nanoTime() + "@example.com";
+		Map<String, Object> unconfigured = service.forgotPassword(unconfiguredEmail);
+		assertEquals(false, unconfigured.get("deliveryConfigured"));
+		assertTrue(String.valueOf(unconfigured.get("message")).contains("not configured"));
+		assertTrue(resetRepository.findByEmail(unconfiguredEmail).isEmpty());
+
+		AppUser known = createVerifiedUser("reset-generic");
+		String knownToken = requestPasswordReset(known);
+		PasswordResetToken knownRecord = resetRepository.findByEmail(known.getEmail()).orElseThrow();
+		knownRecord.setLastSentAt(Instant.now().minus(10, ChronoUnit.MINUTES));
+		resetRepository.save(knownRecord);
+		Map<String, Object> knownResponse = service.forgotPassword(known.getEmail());
+
+		String unknownEmail = "unknown-" + System.nanoTime() + "@example.com";
+		Map<String, Object> unknownResponse = service.forgotPassword(unknownEmail);
+		assertEquals(knownResponse.get("message"), unknownResponse.get("message"));
+		assertFalse(String.valueOf(unknownResponse.get("message")).contains(knownToken));
+		assertTrue(resetRepository.findByEmail(unknownEmail).isEmpty());
+		service.deleteAccount(userRepository.findByEmail(known.getEmail()).orElseThrow());
+	}
+
+	@Test
+	void successfulPasswordResetRevokesSessionsAndPreservesOtherData() {
+		AppUser user = createVerifiedUser("reset-success");
+		String signupToken = (String) service.login(user.getEmail(), "SecurePass123!").get("token");
+		Map<String, Object> secondLogin = service.login(user.getEmail(), "SecurePass123!");
+		String secondToken = (String) secondLogin.get("token");
+		assertTrue(sessionRepository.findByTokenAndExpiresAtAfter(signupToken, Instant.now()).isPresent());
+		assertTrue(sessionRepository.findByTokenAndExpiresAtAfter(secondToken, Instant.now()).isPresent());
+
+		service.saveUserData(user, Map.of("toggles", Map.of("shorts", true)));
+		service.addBlockRule(user, "block", "sites", "reddit.com", null);
+		service.createSchedule(user, Map.of(
+				"name", "Reset test", "startTime", "09:00", "endTime", "17:00"));
+		String oldHash = userRepository.findByEmail(user.getEmail()).orElseThrow().getPasswordHash();
+
+		String token = requestPasswordReset(user);
+		Map<String, Object> reset = service.resetPassword(user.getEmail(), token, "BrandNew123!", "BrandNew123!");
+		assertEquals(true, reset.get("reset"));
+		assertFalse(reset.toString().contains(token));
+
+		AppUser updated = userRepository.findByEmail(user.getEmail()).orElseThrow();
+		assertNotEquals(oldHash, updated.getPasswordHash());
+		assertTrue(passwordEncoder.matches("BrandNew123!", updated.getPasswordHash()));
+		assertFalse(passwordEncoder.matches("SecurePass123!", updated.getPasswordHash()));
+		assertTrue(sessionRepository.findByTokenAndExpiresAtAfter(signupToken, Instant.now()).isEmpty());
+		assertTrue(sessionRepository.findByTokenAndExpiresAtAfter(secondToken, Instant.now()).isEmpty());
+		assertTrue(resetRepository.findByEmail(user.getEmail()).isEmpty());
+
+		Map<String, Object> settings = service.getSettings(updated);
+		assertEquals(true, ((Map<?, ?>) settings.get("toggles")).get("shorts"));
+		List<?> sites = (List<?>) ((Map<?, ?>) service.getLists(updated).get("block")).get("sites");
+		assertEquals(1, sites.size());
+		assertEquals(1, service.getSchedules(updated).size());
+
+		assertNotNull(service.login(user.getEmail(), "BrandNew123!").get("token"));
+		assertEquals(HttpStatus.UNAUTHORIZED, assertThrows(ApiException.class,
+				() -> service.login(user.getEmail(), "SecurePass123!")).getStatus());
+		service.deleteAccount(updated);
+	}
+
+	@Test
+	void expiredResetTokenCannotBeUsed() {
+		AppUser user = createVerifiedUser("reset-expired");
+		String token = requestPasswordReset(user);
+		PasswordResetToken record = resetRepository.findByEmail(user.getEmail()).orElseThrow();
+		record.setExpiresAt(Instant.now().minusSeconds(1));
+		resetRepository.save(record);
+
+		ApiException expired = assertThrows(ApiException.class,
+				() -> service.resetPassword(user.getEmail(), token, "BrandNew123!", "BrandNew123!"));
+		assertEquals(HttpStatus.BAD_REQUEST, expired.getStatus());
+		assertTrue(expired.getMessage().toLowerCase().contains("expired"));
+		assertFalse(expired.getMessage().contains(token));
+		assertTrue(resetRepository.findByEmail(user.getEmail()).isEmpty());
+		service.deleteAccount(userRepository.findByEmail(user.getEmail()).orElseThrow());
+	}
+
+	@Test
+	void resetTokenRejectsMismatchWrongTokenLockoutAndReuse() {
+		AppUser user = createVerifiedUser("reset-lifecycle");
+		String token = requestPasswordReset(user);
+		String oldHash = user.getPasswordHash();
+
+		ApiException mismatch = assertThrows(ApiException.class,
+				() -> service.resetPassword(user.getEmail(), token, "BrandNew123!", "Different123!"));
+		assertEquals(HttpStatus.BAD_REQUEST, mismatch.getStatus());
+		assertEquals(oldHash, userRepository.findByEmail(user.getEmail()).orElseThrow().getPasswordHash());
+
+		String wrong = token + "x";
+		for (int i = 0; i < 4; i++) {
+			ApiException incorrect = assertThrows(ApiException.class,
+					() -> service.resetPassword(user.getEmail(), wrong, "BrandNew123!", "BrandNew123!"));
+			assertEquals(HttpStatus.BAD_REQUEST, incorrect.getStatus());
+			assertFalse(incorrect.getMessage().contains(wrong));
+		}
+		ApiException locked = assertThrows(ApiException.class,
+				() -> service.resetPassword(user.getEmail(), wrong, "BrandNew123!", "BrandNew123!"));
+		assertEquals(HttpStatus.TOO_MANY_REQUESTS, locked.getStatus());
+
+		PasswordResetToken record = resetRepository.findByEmail(user.getEmail()).orElseThrow();
+		record.setLockedUntil(null);
+		record.setAttemptCount(0);
+		resetRepository.save(record);
+
+		Map<String, Object> reset = service.resetPassword(user.getEmail(), token, "BrandNew123!", "BrandNew123!");
+		assertEquals(true, reset.get("reset"));
+
+		ApiException reused = assertThrows(ApiException.class,
+				() -> service.resetPassword(user.getEmail(), token, "Another1234!", "Another1234!"));
+		assertEquals(HttpStatus.BAD_REQUEST, reused.getStatus());
+		assertFalse(reused.getMessage().contains(token));
+		service.deleteAccount(userRepository.findByEmail(user.getEmail()).orElseThrow());
+	}
+
+	@Test
+	void forgotPasswordEnforcesResendCooldown() {
+		AppUser user = createVerifiedUser("reset-cooldown");
+		requestPasswordReset(user);
+		ApiException cooldown = assertThrows(ApiException.class, () -> service.forgotPassword(user.getEmail()));
+		assertEquals(HttpStatus.TOO_MANY_REQUESTS, cooldown.getStatus());
+		assertTrue(cooldown.getMessage().contains("wait"));
+		service.deleteAccount(user);
+	}
+}

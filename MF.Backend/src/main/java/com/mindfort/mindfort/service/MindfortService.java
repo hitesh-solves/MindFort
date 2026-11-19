@@ -1,0 +1,1666 @@
+package com.mindfort.mindfort.service;
+
+import com.mindfort.mindfort.entity.*;
+import com.mindfort.mindfort.repository.*;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
+
+import java.net.URI;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.security.SecureRandom;
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.time.LocalTime;
+import java.time.ZoneId;
+import java.time.temporal.ChronoUnit;
+import java.util.*;
+import java.util.regex.Pattern;
+
+@Service
+public class MindfortService {
+
+    private static final Pattern EMAIL_RE = Pattern.compile("^[^\\s@]+@[^\\s@]+\\.[^\\s@]{2,}$");
+    private static final Pattern TIME_RE = Pattern.compile("^([01]\\d|2[0-3]):[0-5]\\d$");
+    private static final Set<String> VALID_TOGGLES = Set.of(
+            "adult", "media", "shorts", "wachan", "tgsearch", "gambling",
+            "uninstall", "browsers", "newapps"
+    );
+    private static final List<String> CATEGORY_ORDER = List.of(
+            "adult", "media", "shorts", "wachan", "tgsearch", "gambling",
+            "uninstall", "browsers", "newapps"
+    );
+    private static final Set<String> VALID_PARTNER_MODES = Set.of("", "friend", "myself", "timedelay");
+    private static final Set<String> VALID_DAYS = Set.of("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN");
+    private static final Set<String> VALID_DEVICE_SCOPES = Set.of("all", "android", "windows", "browser");
+    private static final long DELAY_MS = 24L * 60 * 60 * 1000;
+    private static final int MAX_FRIEND_ATTEMPTS = 5;
+    private static final long FRIEND_LOCK_MINUTES = 15;
+    private static final int MAX_EMAIL_LENGTH = 254;
+    private static final int MAX_PASSWORD_LENGTH = 128;
+    private static final int MAX_LIST_ITEMS = 200;
+    private static final int MAX_LABEL_LENGTH = 80;
+    private static final int MAX_FEATURE_KEY_LENGTH = 60;
+    private static final int MAX_TARGET_LENGTH = 500;
+
+    // Best-effort domain list only. It is not exhaustive and is not a substitute for
+    // DNS-level filtering or a dedicated content-control service.
+    private static final List<String> ADULT_DOMAINS = List.of(
+            "pornhub.com", "xvideos.com", "xnxx.com", "xhamster.com", "redtube.com",
+            "youporn.com", "tube8.com", "spankbang.com", "beeg.com", "chaturbate.com",
+            "livejasmin.com", "bongacams.com"
+    );
+
+    private static final Map<String, List<String>> CATEGORY_DOMAINS = Map.of(
+            "adult", ADULT_DOMAINS,
+            "shorts", List.of("youtube.com/shorts"),
+            "wachan", List.of("whatsapp.com/channel"),
+            "tgsearch", List.of("t.me", "web.telegram.org"),
+            "media", List.of("images.google.com", "bing.com/images")
+    );
+
+    private final AppUserRepository userRepo;
+    private final UserSessionRepository sessionRepo;
+    private final EmailOtpRepository otpRepo;
+    private final PasswordResetTokenRepository resetRepo;
+    private final UserPreferencesRepository prefsRepo;
+    private final BlockRuleRepository ruleRepo;
+    private final BlockingScheduleRepository scheduleRepo;
+    private final FocusSessionRepository focusRepo;
+    private final PasswordEncoder passwordEncoder;
+    private final EmailService emailService;
+    private final ExternalListService externalListService;
+    private final PlatformTransactionManager transactionManager;
+    private final SecureRandom random = new SecureRandom();
+
+    @Value("${mindfort.otp.expiry-minutes:15}")
+    private long otpExpiryMinutes = 15;
+
+    @Value("${mindfort.otp.resend-cooldown-seconds:60}")
+    private long otpResendCooldownSeconds = 60;
+
+    @Value("${mindfort.otp.request-window-minutes:15}")
+    private long otpRequestWindowMinutes = 15;
+
+    @Value("${mindfort.otp.max-requests-per-window:5}")
+    private long otpMaxRequestsPerWindow = 5;
+
+    @Value("${mindfort.otp.max-attempts:5}")
+    private long otpMaxAttempts = 5;
+
+    @Value("${mindfort.otp.lock-minutes:15}")
+    private long otpLockMinutes = 15;
+
+    @Value("${mindfort.reset.expiry-minutes:15}")
+    private long resetExpiryMinutes = 15;
+
+    @Value("${mindfort.reset.resend-cooldown-seconds:60}")
+    private long resetResendCooldownSeconds = 60;
+
+    @Value("${mindfort.reset.request-window-minutes:15}")
+    private long resetRequestWindowMinutes = 15;
+
+    @Value("${mindfort.reset.max-requests-per-window:5}")
+    private long resetMaxRequestsPerWindow = 5;
+
+    @Value("${mindfort.reset.max-attempts:5}")
+    private long resetMaxAttempts = 5;
+
+    @Value("${mindfort.reset.lock-minutes:15}")
+    private long resetLockMinutes = 15;
+
+    public MindfortService(
+            AppUserRepository userRepo,
+            UserSessionRepository sessionRepo,
+            EmailOtpRepository otpRepo,
+            PasswordResetTokenRepository resetRepo,
+            UserPreferencesRepository prefsRepo,
+            BlockRuleRepository ruleRepo,
+            BlockingScheduleRepository scheduleRepo,
+            FocusSessionRepository focusRepo,
+            PasswordEncoder passwordEncoder,
+            EmailService emailService,
+            ExternalListService externalListService,
+            PlatformTransactionManager transactionManager
+    ) {
+        this.userRepo = userRepo;
+        this.sessionRepo = sessionRepo;
+        this.otpRepo = otpRepo;
+        this.resetRepo = resetRepo;
+        this.prefsRepo = prefsRepo;
+        this.ruleRepo = ruleRepo;
+        this.scheduleRepo = scheduleRepo;
+        this.focusRepo = focusRepo;
+        this.passwordEncoder = passwordEncoder;
+        this.emailService = emailService;
+        this.externalListService = externalListService;
+        this.transactionManager = transactionManager;
+    }
+
+    // ---------- Auth & OTP ----------
+
+    @Transactional
+    public Map<String, Object> signup(String rawEmail, String password) {
+        String email = normalizeEmail(rawEmail);
+        validateEmail(email);
+        if (password == null || password.length() < 8) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Password must be at least 8 characters.");
+        }
+        if (password.length() > MAX_PASSWORD_LENGTH) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Password must be at most 128 characters.");
+        }
+        if (userRepo.existsByEmail(email)) {
+            throw new ApiException(HttpStatus.CONFLICT, "An account with this email already exists.");
+        }
+
+        AppUser user = new AppUser();
+        user.setEmail(email);
+        user.setPasswordHash(passwordEncoder.encode(password));
+        user.setEmailVerified(false);
+        user = userRepo.save(user);
+
+        UserPreferences prefs = new UserPreferences();
+        prefs.setUser(user);
+        prefsRepo.save(prefs);
+
+        String otp = issueOtp(email, false);
+        boolean mailed = emailService.sendOtpEmail(email, otp);
+        String token = createSession(user);
+
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("token", token);
+        res.put("user", sanitizeUser(user));
+        res.put("verificationRequired", !user.isEmailVerified());
+        res.put("otpSent", mailed);
+        res.put("otpPolicy", otpPolicy());
+        res.put("cooldownUntil", otpCooldownUntil(Instant.now()));
+        if (!mailed) {
+            res.put("emailFailure", emailService.lastDeliveryStatus().name());
+            res.put("message", "Account created, but the verification email could not be sent. Check your email settings and try again.");
+        }
+        return res;
+    }
+
+    @Transactional
+    public Map<String, Object> login(String rawEmail, String password) {
+        String email = normalizeEmail(rawEmail);
+        validateEmail(email);
+        if (password == null || password.isEmpty()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Enter your password.");
+        }
+
+        AppUser user = userRepo.findByEmail(email)
+                .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "Incorrect email or password."));
+
+        if (!passwordEncoder.matches(password, user.getPasswordHash())) {
+            throw new ApiException(HttpStatus.UNAUTHORIZED, "Incorrect email or password.");
+        }
+
+        String token = createSession(user);
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("token", token);
+        res.put("user", sanitizeUser(user));
+        res.put("verificationRequired", !user.isEmailVerified());
+        return res;
+    }
+
+    public Map<String, Object> sanitizeUser(AppUser user) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", user.getId());
+        m.put("email", user.getEmail());
+        m.put("emailVerified", user.isEmailVerified());
+        m.put("created", user.getCreatedAt().toString());
+        return m;
+    }
+
+    @Transactional
+    public Map<String, Object> sendOtp(AppUser user) {
+        String otp = issueOtp(user.getEmail(), true);
+        boolean mailed = emailService.sendOtpEmail(user.getEmail(), otp);
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("sent", mailed);
+        res.put("otpPolicy", otpPolicy());
+        res.put("cooldownUntil", otpCooldownUntil(Instant.now()));
+        if (!mailed) {
+            res.put("emailFailure", emailService.lastDeliveryStatus().name());
+        }
+        res.put("message", mailed
+                ? "Verification code sent to " + user.getEmail() + "."
+                : "Verification email could not be sent. Check your email settings and try again.");
+        return res;
+    }
+
+    // No surrounding transaction: failed attempts and expiry cleanup must persist
+    // even though the method throws an ApiException to the caller.
+    public Map<String, Object> verifyOtp(AppUser user, String code) {
+        Instant now = Instant.now();
+        EmailOtp record = otpRepo.findByEmail(user.getEmail())
+                .orElseThrow(() -> new ApiException(HttpStatus.BAD_REQUEST, "Verification code is missing or expired. Request a new one."));
+
+        if (record.getLockedUntil() != null && record.getLockedUntil().isAfter(now)) {
+            throw new ApiException(HttpStatus.TOO_MANY_REQUESTS, "Too many incorrect attempts. Verification is temporarily locked.");
+        }
+        if (record.getExpiresAt() == null || !record.getExpiresAt().isAfter(now)) {
+            otpRepo.delete(record);
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Verification code is missing or expired. Request a new one.");
+        }
+
+        String trimmed = code == null ? "" : code.trim();
+        boolean validFormat = trimmed.matches("^\\d{6}$");
+        boolean matches = validFormat && passwordEncoder.matches(trimmed, record.getCodeHash());
+        if (!matches) {
+            long attempts = (record.getAttemptCount() == null ? 0 : record.getAttemptCount()) + 1L;
+            record.setAttemptCount((int) Math.min(attempts, Integer.MAX_VALUE));
+            if (attempts >= Math.max(1, otpMaxAttempts)) {
+                record.setLockedUntil(now.plus(Math.max(1, otpLockMinutes), ChronoUnit.MINUTES));
+                otpRepo.save(record);
+                throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,
+                        "Too many incorrect attempts. Verification is temporarily locked.");
+            }
+            otpRepo.save(record);
+            throw new ApiException(HttpStatus.BAD_REQUEST,
+                    validFormat ? "Incorrect verification code." : "Enter the 6-digit verification code.");
+        }
+
+        AppUser managed = userRepo.findById(user.getId())
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Account not found."));
+        managed.setEmailVerified(true);
+        userRepo.save(managed);
+        otpRepo.delete(record);
+
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("verified", true);
+        res.put("user", sanitizeUser(managed));
+        return res;
+    }
+
+    public Map<String, Object> otpPolicy() {
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("expiryMinutes", Math.max(1, otpExpiryMinutes));
+        res.put("resendCooldownSeconds", Math.max(0, otpResendCooldownSeconds));
+        res.put("requestWindowMinutes", Math.max(1, otpRequestWindowMinutes));
+        res.put("maxRequestsPerWindow", Math.max(1, otpMaxRequestsPerWindow));
+        res.put("maxAttempts", Math.max(1, otpMaxAttempts));
+        res.put("lockMinutes", Math.max(1, otpLockMinutes));
+        return res;
+    }
+
+    public Map<String, Object> forgotPassword(String rawEmail) {
+        Map<String, Object> res = new LinkedHashMap<>();
+        if (!emailService.isSmtpConfigured()) {
+            res.put("deliveryConfigured", false);
+            res.put("emailFailure", SmtpStatus.NOT_CONFIGURED.name());
+            res.put("message", "Email delivery is not configured. Ask the administrator to configure SMTP before requesting a password reset.");
+            return res;
+        }
+        res.put("deliveryConfigured", true);
+        res.put("message", "If an account exists for that email, check your inbox for password reset instructions.");
+
+        String email = normalizeEmail(rawEmail);
+        if (email.isEmpty() || email.length() > MAX_EMAIL_LENGTH || !EMAIL_RE.matcher(email).matches()) {
+            return res;
+        }
+
+        Instant now = Instant.now();
+        PasswordResetToken rec = resetRepo.findByEmail(email).orElseGet(PasswordResetToken::new);
+        boolean existing = rec.getEmail() != null;
+        if (existing) {
+            enforceResetRequestLimits(rec, now);
+        }
+
+        Optional<AppUser> found = userRepo.findByEmail(email);
+        if (found.isEmpty()) {
+            return res;
+        }
+
+        String token = generateResetToken();
+        rec.setEmail(email);
+        rec.setUserId(found.get().getId());
+        rec.setTokenHash(hashResetToken(token));
+        rec.setExpiresAt(now.plus(Math.max(1, resetExpiryMinutes), ChronoUnit.MINUTES));
+        rec.setLastSentAt(now);
+        rec.setAttemptCount(0);
+        rec.setLockedUntil(null);
+        if (!existing || rec.getWindowStartedAt() == null) {
+            rec.setWindowStartedAt(now);
+            rec.setRequestCount(1);
+        } else {
+            rec.setRequestCount((rec.getRequestCount() == null ? 0 : rec.getRequestCount()) + 1);
+        }
+        resetRepo.save(rec);
+
+        boolean sent = emailService.sendPasswordResetEmail(email, token, resetExpiryMinutes);
+        if (!sent) {
+            res.put("emailFailure", emailService.lastDeliveryStatus().name());
+            // Keep the rate-limit counters, but invalidate the undelivered token.
+            rec.setTokenHash(null);
+            rec.setUserId(null);
+            rec.setExpiresAt(null);
+            resetRepo.save(rec);
+        }
+        return res;
+    }
+
+    public Map<String, Object> resetPassword(String rawEmail, String rawToken, String password, String confirmPassword) {
+        validateNewPassword(password, confirmPassword);
+        String email = normalizeEmail(rawEmail);
+        validateEmail(email);
+        String token = rawToken == null ? "" : rawToken.trim();
+        if (token.isEmpty() || token.length() > 200) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Enter the reset token from your email.");
+        }
+
+        Instant now = Instant.now();
+        PasswordResetToken rec = resetRepo.findByEmail(email)
+                .orElseThrow(() -> new ApiException(HttpStatus.BAD_REQUEST,
+                        "Reset token is invalid or has expired. Request a new one."));
+
+        if (rec.getLockedUntil() != null && rec.getLockedUntil().isAfter(now)) {
+            throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,
+                    "Too many incorrect reset attempts. Password reset is temporarily locked.");
+        }
+        if (rec.getExpiresAt() == null || !rec.getExpiresAt().isAfter(now)
+                || rec.getTokenHash() == null || rec.getUserId() == null) {
+            resetRepo.delete(rec);
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Reset token has expired. Request a new one.");
+        }
+
+        String providedHash = hashResetToken(token);
+        if (!MessageDigest.isEqual(rec.getTokenHash().getBytes(StandardCharsets.UTF_8),
+                providedHash.getBytes(StandardCharsets.UTF_8))) {
+            long attempts = (rec.getAttemptCount() == null ? 0L : rec.getAttemptCount()) + 1L;
+            rec.setAttemptCount((int) Math.min(attempts, Integer.MAX_VALUE));
+            if (attempts >= Math.max(1, resetMaxAttempts)) {
+                rec.setLockedUntil(now.plus(Math.max(1, resetLockMinutes), ChronoUnit.MINUTES));
+                resetRepo.save(rec);
+                throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,
+                        "Too many incorrect reset attempts. Password reset is temporarily locked.");
+            }
+            resetRepo.save(rec);
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Incorrect reset token.");
+        }
+
+        final String resetEmail = rec.getEmail();
+        final String resetUserId = rec.getUserId();
+        final String newPasswordHash = passwordEncoder.encode(password);
+        new TransactionTemplate(transactionManager).execute(status -> {
+            AppUser managed = userRepo.findById(resetUserId)
+                    .orElseThrow(() -> new ApiException(HttpStatus.BAD_REQUEST,
+                            "Reset token is invalid or has expired. Request a new one."));
+            managed.setPasswordHash(newPasswordHash);
+            userRepo.save(managed);
+            sessionRepo.deleteByUserId(resetUserId);
+            resetRepo.deleteByEmail(resetEmail);
+            return null;
+        });
+
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("reset", true);
+        res.put("message", "Password updated. Log in with your new password.");
+        return res;
+    }
+
+    @Transactional
+    public void logout(String token) {
+        if (token != null && !token.isBlank()) {
+            sessionRepo.deleteById(token);
+        }
+    }
+
+    @Transactional
+    public void deleteAccount(AppUser user) {
+        String uid = user.getId();
+        sessionRepo.deleteByUserId(uid);
+        otpRepo.deleteByEmail(user.getEmail());
+        resetRepo.deleteByEmail(user.getEmail());
+        focusRepo.deleteByUserId(uid);
+        scheduleRepo.deleteByUserId(uid);
+        ruleRepo.deleteByUserId(uid);
+        prefsRepo.findById(uid).ifPresent(prefsRepo::delete);
+        sessionRepo.flush();
+        userRepo.deleteById(uid);
+    }
+
+    // ---------- Unified User Data & Settings ----------
+
+    @Transactional
+    public Map<String, Object> getUserData(AppUser user) {
+        UserPreferences prefs = getOrCreatePrefs(user);
+        return buildUserState(user, prefs);
+    }
+
+    @Transactional
+    @SuppressWarnings("unchecked")
+    public Map<String, Object> saveUserData(AppUser user, Map<String, Object> body) {
+        if (body == null) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Request body is required.");
+        }
+        UserPreferences prefs = getOrCreatePrefs(user);
+
+        if (body.get("toggles") instanceof Map<?, ?> rawToggles) {
+            Map<String, Boolean> current = decodeBooleanMap(prefs.getTogglesJson());
+            for (Map.Entry<?, ?> e : rawToggles.entrySet()) {
+                String k = String.valueOf(e.getKey());
+                if (VALID_TOGGLES.contains(k)) {
+                    current.put(k, Boolean.TRUE.equals(e.getValue()));
+                }
+            }
+            prefs.setTogglesJson(encodeBooleanMap(current));
+        }
+
+        if (body.containsKey("partnerMode")) {
+            String pm = body.get("partnerMode") == null ? "" : String.valueOf(body.get("partnerMode"));
+            if (!VALID_PARTNER_MODES.contains(pm)) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid accountability partner mode.");
+            }
+            if ("friend".equals(pm)) {
+                String pe = normalizeEmail(body.get("partnerEmail") == null ? "" : String.valueOf(body.get("partnerEmail")));
+                validateEmail(pe);
+                if (pe.equals(user.getEmail())) {
+                    throw new ApiException(HttpStatus.BAD_REQUEST, "Choose someone other than yourself.");
+                }
+                prefs.setPartnerEmail(pe);
+            } else {
+                prefs.setPartnerEmail("");
+            }
+            prefs.setPartnerMode(pm);
+        }
+
+        if (body.get("screen") instanceof Map<?, ?> scr) {
+            applyScreenValidation(prefs, scr);
+        }
+
+        // pending.delay is server-managed only. Client-supplied values are ignored so
+        // an accountability delay cannot be forged through the generic settings write.
+
+        prefs.setRuleVersion(Math.max(1L, prefs.getRuleVersion()) + 1L);
+        prefsRepo.save(prefs);
+
+        if (body.get("lists") instanceof Map<?, ?> lists) {
+            Map<String, String> previousCategories = captureRuleCategories(user);
+            ruleRepo.deleteByUserId(user.getId());
+            ruleRepo.flush();
+            saveRulesForType(user, lists.get("block"), BlockRule.ListType.BLOCK, previousCategories);
+            saveRulesForType(user, lists.get("white"), BlockRule.ListType.WHITE, previousCategories);
+        }
+
+        return buildUserState(user, prefs);
+    }
+
+    @Transactional
+    public Map<String, Object> getSettings(AppUser user) {
+        UserPreferences prefs = getOrCreatePrefs(user);
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("toggles", decodeBooleanMap(prefs.getTogglesJson()));
+        res.put("screen", buildScreenMap(prefs));
+        res.put("partnerMode", prefs.getPartnerMode());
+        res.put("partnerEmail", prefs.getPartnerEmail());
+        res.put("pending", buildPendingMap(prefs));
+        return res;
+    }
+
+    /**
+     * Additive, versioned rule snapshot for native device clients. It is a contract
+     * for enforcement, not enforcement itself: the client must apply these rules.
+     */
+    public Map<String, Object> getDeviceRules(AppUser user) {
+        UserPreferences prefs = getOrCreatePrefs(user);
+        Map<String, Boolean> toggles = decodeBooleanMap(prefs.getTogglesJson());
+        Map<String, Long> userCategoryCounts = new HashMap<>();
+        for (BlockRule rule : ruleRepo.findByUserIdOrderByCreatedAtDesc(user.getId())) {
+            if (rule.getListType() == BlockRule.ListType.BLOCK
+                    && rule.getItemType() == BlockRule.ItemType.SITE
+                    && rule.getCategory() != null && !rule.getCategory().isBlank()) {
+                userCategoryCounts.merge(rule.getCategory(), 1L, Long::sum);
+            }
+        }
+
+        Map<String, Object> categories = new LinkedHashMap<>();
+        for (String key : CATEGORY_ORDER) {
+            List<String> builtIn = CATEGORY_DOMAINS.getOrDefault(key, List.of());
+            Map<String, Object> category = new LinkedHashMap<>();
+            category.put("enabled", Boolean.TRUE.equals(toggles.get(key)));
+            category.put("userRuleCount", userCategoryCounts.getOrDefault(key, 0L));
+            category.put("builtInRuleCount", builtIn.size());
+            category.put("builtInDomains", builtIn);
+            category.put("builtInComplete", false);
+            category.put("source", builtIn.isEmpty() ? "device-required" : "built-in best-effort");
+            categories.put(key, category);
+        }
+
+        List<Map<String, Object>> externalSources = new ArrayList<>();
+        if (externalListService != null) {
+            for (ExternalListService.SourceStatus status : externalListService.status()) {
+                Map<String, Object> source = new LinkedHashMap<>();
+                source.put("id", status.id());
+                source.put("label", status.label());
+                source.put("category", status.category());
+                source.put("enabled", status.enabled());
+                source.put("loaded", status.loaded());
+                source.put("domainCount", status.domainCount());
+                source.put("fetchedAt", status.fetchedAt() == null ? null : status.fetchedAt().toString());
+                source.put("attribution", status.attribution());
+                externalSources.add(source);
+            }
+        }
+        Map<String, Object> externalLists = new LinkedHashMap<>();
+        externalLists.put("enforceThreat", externalListService != null && externalListService.enforceThreat());
+        externalLists.put("enforceAdTracker", externalListService != null && externalListService.enforceAdTracker());
+        externalLists.put("sources", externalSources);
+
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("contractVersion", 1);
+        res.put("version", Math.max(1L, prefs.getRuleVersion()));
+        res.put("generatedAt", Instant.now().toString());
+        res.put("serverTimeMillis", System.currentTimeMillis());
+        res.put("serverTimeZone", ZoneId.systemDefault().getId());
+        res.put("toggles", toggles);
+        res.put("lists", getLists(user));
+        res.put("ruleDetails", ruleDetails(user));
+        res.put("categories", categories);
+        res.put("schedules", getSchedules(user));
+        res.put("focus", getActiveFocus(user));
+        res.put("pending", buildPendingMap(prefs));
+        res.put("screen", buildScreenMap(prefs));
+        res.put("externalLists", externalLists);
+        res.put("enforcement", Map.of(
+                "backendVerdictOnly", true,
+                "deviceEnforcementRequired", true,
+                "note", "Backend evaluates rules but cannot block traffic; a device client must enforce them."
+        ));
+        return res;
+    }
+
+    @Transactional
+    public Map<String, Object> updateSettings(AppUser user, Map<String, Object> body) {
+        saveUserData(user, body);
+        return getSettings(user);
+    }
+
+    // ---------- Blocklist & Whitelist & Rule Evaluation ----------
+
+    public Map<String, Object> getLists(AppUser user) {
+        List<BlockRule> all = ruleRepo.findByUserIdOrderByCreatedAtDesc(user.getId());
+        List<String> blockApps = new ArrayList<>();
+        List<String> blockSites = new ArrayList<>();
+        List<String> whiteApps = new ArrayList<>();
+        List<String> whiteSites = new ArrayList<>();
+        for (BlockRule r : all) {
+            if (r.getListType() == BlockRule.ListType.BLOCK) {
+                if (r.getItemType() == BlockRule.ItemType.APP) blockApps.add(r.getRuleValue());
+                else blockSites.add(r.getRuleValue());
+            } else {
+                if (r.getItemType() == BlockRule.ItemType.APP) whiteApps.add(r.getRuleValue());
+                else whiteSites.add(r.getRuleValue());
+            }
+        }
+        Map<String, Object> block = new LinkedHashMap<>();
+        block.put("apps", blockApps);
+        block.put("sites", blockSites);
+        Map<String, Object> white = new LinkedHashMap<>();
+        white.put("apps", whiteApps);
+        white.put("sites", whiteSites);
+        Map<String, Object> lists = new LinkedHashMap<>();
+        lists.put("block", block);
+        lists.put("white", white);
+        return lists;
+    }
+
+    @Transactional
+    public Map<String, Object> addBlockRule(AppUser user, String rawListType, String rawItemType,
+                                            String rawValue, String category) {
+        return addBlockRule(user, rawListType, rawItemType, rawValue, category, null);
+    }
+
+    @Transactional
+    public Map<String, Object> addBlockRule(AppUser user, String rawListType, String rawItemType,
+                                            String rawValue, String category, Map<String, ?> options) {
+        BlockRule.ListType listType = parseListType(rawListType);
+        BlockRule.ItemType itemType = parseItemType(rawItemType);
+        String normalized = normalizeListItem(itemType, rawValue);
+        if (normalized == null) {
+            throw new ApiException(HttpStatus.BAD_REQUEST,
+                    "Enter a valid " + (itemType == BlockRule.ItemType.APP ? "app name" : "keyword or website") + ".");
+        }
+        if (ruleRepo.existsByUserIdAndListTypeAndItemTypeAndRuleValueIgnoreCase(user.getId(), listType, itemType, normalized)) {
+            throw new ApiException(HttpStatus.CONFLICT, "Already in the list.");
+        }
+        BlockRule rule = new BlockRule();
+        rule.setUser(userRepo.getReferenceById(user.getId()));
+        rule.setListType(listType);
+        rule.setItemType(itemType);
+        rule.setRuleValue(normalized);
+        rule.setCategory(normalizeCategory(category));
+        rule.setSource("USER");
+        applyRuleOptions(rule, options);
+        ruleRepo.save(rule);
+        bumpRuleVersion(user);
+
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("item", normalized);
+        res.put("lists", getLists(user));
+        return res;
+    }
+
+    @Transactional
+    public Map<String, Object> updateBlockRule(
+            AppUser user, String rawListType, String rawItemType, String rawOldValue, String rawNewValue) {
+        return updateBlockRule(user, rawListType, rawItemType, rawOldValue, rawNewValue, null);
+    }
+
+    @Transactional
+    public Map<String, Object> updateBlockRule(
+            AppUser user, String rawListType, String rawItemType, String rawOldValue,
+            String rawNewValue, Map<String, ?> options) {
+        BlockRule.ListType listType = parseListType(rawListType);
+        BlockRule.ItemType itemType = parseItemType(rawItemType);
+        if (rawOldValue == null || rawOldValue.isBlank()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "oldValue is required.");
+        }
+        String normalized = normalizeListItem(itemType, rawNewValue);
+        if (normalized == null) {
+            throw new ApiException(HttpStatus.BAD_REQUEST,
+                    "Enter a valid " + (itemType == BlockRule.ItemType.APP ? "app name" : "keyword or website") + ".");
+        }
+        List<BlockRule> existing = ruleRepo.findByUserIdAndListTypeAndItemTypeOrderByCreatedAtDesc(user.getId(), listType, itemType);
+        BlockRule target = existing.stream()
+                .filter(r -> r.getRuleValue().equalsIgnoreCase(rawOldValue.trim()))
+                .findFirst()
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Item not found in list."));
+        boolean duplicate = existing.stream()
+                .anyMatch(r -> !r.getId().equals(target.getId()) && r.getRuleValue().equalsIgnoreCase(normalized));
+        if (duplicate) {
+            throw new ApiException(HttpStatus.CONFLICT, "Already in the list.");
+        }
+        target.setRuleValue(normalized);
+        applyRuleOptions(target, options);
+        ruleRepo.save(target);
+        bumpRuleVersion(user);
+
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("item", normalized);
+        res.put("lists", getLists(user));
+        return res;
+    }
+
+    @Transactional
+    public Map<String, Object> removeBlockRule(AppUser user, String rawListType, String rawItemType, String value) {
+        BlockRule.ListType listType = parseListType(rawListType);
+        BlockRule.ItemType itemType = parseItemType(rawItemType);
+        if (value == null || value.isBlank()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "value is required.");
+        }
+        List<BlockRule> existing = ruleRepo.findByUserIdAndListTypeAndItemTypeOrderByCreatedAtDesc(user.getId(), listType, itemType);
+        BlockRule target = existing.stream()
+                .filter(r -> r.getRuleValue().equalsIgnoreCase(value.trim()))
+                .findFirst()
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Item not found in list."));
+        ruleRepo.delete(target);
+        bumpRuleVersion(user);
+
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("removed", value.trim());
+        res.put("lists", getLists(user));
+        return res;
+    }
+
+    public Map<String, Object> evaluateTarget(AppUser user, String rawTarget, String rawType) {
+        if (rawTarget == null || rawTarget.isBlank()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Target app or website/URL is required.");
+        }
+        if (rawTarget.length() > MAX_TARGET_LENGTH) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Target is too long.");
+        }
+        String target = rawTarget.trim().toLowerCase();
+        String type = rawType == null ? "site" : rawType.trim().toLowerCase();
+        UserPreferences prefs = getOrCreatePrefs(user);
+        Map<String, Boolean> toggles = decodeBooleanMap(prefs.getTogglesJson());
+        List<BlockRule> rules = ruleRepo.findByUserIdOrderByCreatedAtDesc(user.getId());
+        Map<String, Object> screen = buildScreenMap(prefs);
+
+        if ("app".equals(type)) {
+            boolean whitelisted = rules.stream().filter(BlockRule::isEnabled)
+                    .anyMatch(r -> r.getListType() == BlockRule.ListType.WHITE
+                            && r.getItemType() == BlockRule.ItemType.APP && r.getRuleValue().equalsIgnoreCase(target));
+            if (whitelisted) return Map.of("blocked", false, "reason", "whitelisted_app");
+
+            boolean blocked = rules.stream().filter(BlockRule::isEnabled)
+                    .anyMatch(r -> r.getListType() == BlockRule.ListType.BLOCK
+                            && r.getItemType() == BlockRule.ItemType.APP && r.getRuleValue().equalsIgnoreCase(target));
+            if (blocked) return Map.of("blocked", true, "reason", "blocklist_app", "screen", screen);
+
+            return Map.of("blocked", false, "reason", "allowed");
+        }
+
+        String cleanUrl = target.replaceFirst("^https?://", "").replaceFirst("^www\\.", "");
+        String domain = cleanUrl.split("[/?#]")[0];
+
+        boolean whiteSite = rules.stream()
+                .filter(r -> r.getListType() == BlockRule.ListType.WHITE && r.getItemType() == BlockRule.ItemType.SITE)
+                .filter(BlockRule::isEnabled)
+                .anyMatch(r -> matchesRule(r, cleanUrl, domain));
+        if (whiteSite) return Map.of("blocked", false, "reason", "whitelisted_site");
+
+        Optional<BlockRule> matchedBlock = rules.stream()
+                .filter(r -> r.getListType() == BlockRule.ListType.BLOCK && r.getItemType() == BlockRule.ItemType.SITE)
+                .filter(BlockRule::isEnabled)
+                .filter(r -> matchesRule(r, cleanUrl, domain))
+                .min(Comparator.comparingInt(BlockRule::getPriority)
+                        .thenComparing(Comparator.comparing(BlockRule::getCreatedAt).reversed()));
+        if (matchedBlock.isPresent()) {
+            String val = matchedBlock.get().getRuleValue();
+            String kind = val.contains(".") ? "blocklist_domain" : "blocklist_keyword";
+            return Map.of("blocked", true, "reason", kind, "matchedRule", val, "screen", screen);
+        }
+
+        for (Map.Entry<String, List<String>> entry : CATEGORY_DOMAINS.entrySet()) {
+            if (Boolean.TRUE.equals(toggles.get(entry.getKey()))
+                    && entry.getValue().stream().anyMatch(cleanUrl::contains)) {
+                return Map.of("blocked", true, "reason", "category_" + entry.getKey(), "screen", screen);
+            }
+        }
+
+        // Feed-backed category protections. These act like category rules: they only
+        // apply while the matching user toggle is on, and they sit above schedules
+        // and global external threat/ad-tracker enforcement in precedence.
+        if (externalListService != null) {
+            if (Boolean.TRUE.equals(toggles.get("adult"))) {
+                Optional<String> adultSource = externalListService.matchingAdultSource(domain);
+                if (adultSource.isPresent()) {
+                    return Map.of("blocked", true, "reason", "external_adult",
+                            "matchedRule", adultSource.get() + ":" + domain, "screen", screen);
+                }
+            }
+            if (Boolean.TRUE.equals(toggles.get("gambling"))) {
+                Optional<String> gamblingSource = externalListService.matchingGamblingSource(domain);
+                if (gamblingSource.isPresent()) {
+                    return Map.of("blocked", true, "reason", "external_gambling",
+                            "matchedRule", gamblingSource.get() + ":" + domain, "screen", screen);
+                }
+            }
+        }
+
+        List<BlockingSchedule> schedules = scheduleRepo.findByUserIdOrderByCreatedAtAsc(user.getId());
+        for (BlockingSchedule sched : schedules) {
+            if (isScheduleActiveNow(sched) && sched.getCategories() != null && !sched.getCategories().isBlank()) {
+                for (String cat : sched.getCategories().split(",")) {
+                    List<String> patterns = CATEGORY_DOMAINS.getOrDefault(cat.trim(), List.of());
+                    if (patterns.stream().anyMatch(cleanUrl::contains)) {
+                        return Map.of("blocked", true, "reason", "schedule_" + sched.getName(), "screen", screen);
+                    }
+                }
+            }
+        }
+
+        if (externalListService != null && externalListService.enforceThreat()) {
+            Optional<String> threatSource = externalListService.matchingThreatSource(domain);
+            if (threatSource.isPresent()) {
+                return Map.of(
+                        "blocked", true,
+                        "reason", "external_threat",
+                        "matchedRule", threatSource.get() + ":" + domain,
+                        "screen", screen
+                );
+            }
+        }
+
+        if (externalListService != null && externalListService.enforceAdTracker()) {
+            Optional<String> trackerSource = externalListService.matchingAdTrackerSource(domain);
+            if (trackerSource.isPresent()) {
+                return Map.of(
+                        "blocked", true,
+                        "reason", "external_ad_tracker",
+                        "matchedRule", trackerSource.get() + ":" + domain,
+                        "screen", screen
+                );
+            }
+        }
+
+        return Map.of("blocked", false, "reason", "allowed");
+    }
+
+    // ---------- Schedules & Focus Mode ----------
+
+    public List<Map<String, Object>> getSchedules(AppUser user) {
+        return scheduleRepo.findByUserIdOrderByCreatedAtAsc(user.getId()).stream()
+                .map(this::toScheduleMap)
+                .toList();
+    }
+
+    @Transactional
+    public Map<String, Object> createSchedule(AppUser user, Map<String, Object> body) {
+        if (body == null) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Request body is required.");
+        }
+        String name = String.valueOf(body.getOrDefault("name", "")).trim();
+        String startTime = String.valueOf(body.getOrDefault("startTime", "09:00")).trim();
+        String endTime = String.valueOf(body.getOrDefault("endTime", "17:00")).trim();
+        if (name.isEmpty() || name.length() > 60) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Schedule name must be 1–60 characters.");
+        }
+        if (!TIME_RE.matcher(startTime).matches() || !TIME_RE.matcher(endTime).matches()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Start and end times must use HH:MM format.");
+        }
+
+        BlockingSchedule sched = new BlockingSchedule();
+        sched.setUser(userRepo.getReferenceById(user.getId()));
+        sched.setName(name);
+        sched.setStartTime(startTime);
+        sched.setEndTime(endTime);
+        sched.setDaysOfWeek(joinDays(body.get("daysOfWeek")));
+        sched.setCategories(joinCategories(body.get("categories")));
+        sched.setEnabled(!Boolean.FALSE.equals(body.get("enabled")));
+        BlockingSchedule saved = scheduleRepo.save(sched);
+        bumpRuleVersion(user);
+        return toScheduleMap(saved);
+    }
+
+    @Transactional
+    public Map<String, Object> updateSchedule(AppUser user, String id, Map<String, Object> body) {
+        if (body == null) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Request body is required.");
+        }
+        BlockingSchedule sched = scheduleRepo.findByIdAndUserId(id, user.getId())
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Schedule not found."));
+
+        if (body.containsKey("name")) {
+            String name = String.valueOf(body.get("name")).trim();
+            if (name.isEmpty() || name.length() > 60) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "Schedule name must be 1–60 characters.");
+            }
+            sched.setName(name);
+        }
+        if (body.containsKey("startTime")) {
+            String st = String.valueOf(body.get("startTime")).trim();
+            if (!TIME_RE.matcher(st).matches()) throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid startTime.");
+            sched.setStartTime(st);
+        }
+        if (body.containsKey("endTime")) {
+            String et = String.valueOf(body.get("endTime")).trim();
+            if (!TIME_RE.matcher(et).matches()) throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid endTime.");
+            sched.setEndTime(et);
+        }
+        if (body.containsKey("daysOfWeek")) {
+            sched.setDaysOfWeek(joinDays(body.get("daysOfWeek")));
+        }
+        if (body.containsKey("categories")) {
+            sched.setCategories(joinCategories(body.get("categories")));
+        }
+        if (body.containsKey("enabled")) {
+            sched.setEnabled(Boolean.TRUE.equals(body.get("enabled")));
+        }
+        BlockingSchedule saved = scheduleRepo.save(sched);
+        bumpRuleVersion(user);
+        return toScheduleMap(saved);
+    }
+
+    @Transactional
+    public void deleteSchedule(AppUser user, String id) {
+        BlockingSchedule sched = scheduleRepo.findByIdAndUserId(id, user.getId())
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Schedule not found."));
+        scheduleRepo.delete(sched);
+        bumpRuleVersion(user);
+    }
+
+    public Map<String, Object> getActiveFocus(AppUser user) {
+        long now = System.currentTimeMillis();
+        return focusRepo.findFirstByUserIdAndActiveTrueAndEndTimeGreaterThan(user.getId(), now)
+                .map(this::toFocusMap)
+                .orElse(null);
+    }
+
+    @Transactional
+    public Map<String, Object> startFocus(AppUser user, int minutes) {
+        if (minutes < 1 || minutes > 240) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Duration must be between 1 and 240 minutes.");
+        }
+        List<FocusSession> prev = focusRepo.findByUserIdAndActiveTrue(user.getId());
+        for (FocusSession f : prev) {
+            f.setActive(false);
+        }
+        focusRepo.saveAll(prev);
+
+        long now = System.currentTimeMillis();
+        FocusSession session = new FocusSession();
+        session.setUser(userRepo.getReferenceById(user.getId()));
+        session.setDurationMinutes(minutes);
+        session.setStartTime(now);
+        session.setEndTime(now + minutes * 60_000L);
+        session.setActive(true);
+        FocusSession saved = focusRepo.save(session);
+        bumpRuleVersion(user);
+        return toFocusMap(saved);
+    }
+
+    @Transactional
+    public void stopFocus(AppUser user) {
+        List<FocusSession> prev = focusRepo.findByUserIdAndActiveTrue(user.getId());
+        for (FocusSession f : prev) {
+            f.setActive(false);
+        }
+        focusRepo.saveAll(prev);
+        bumpRuleVersion(user);
+    }
+
+    // ---------- Accountability Partner ----------
+
+    @Transactional
+    public Map<String, Object> requestFriendApproval(AppUser user, String featureLabel) {
+        if (featureLabel == null || featureLabel.isBlank()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "featureLabel is required.");
+        }
+        if (featureLabel.trim().length() > MAX_LABEL_LENGTH) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "featureLabel must be at most 80 characters.");
+        }
+        UserPreferences prefs = getOrCreatePrefs(user);
+        if (!"friend".equals(prefs.getPartnerMode()) || prefs.getPartnerEmail().isBlank()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Friend accountability partner is not configured.");
+        }
+        String code = generateSixDigitCode();
+        long at = System.currentTimeMillis();
+        prefs.setPendingFriendJson(encodeFriendPending(passwordEncoder.encode(code), featureLabel.trim(), at));
+        prefsRepo.save(prefs);
+        bumpRuleVersion(user);
+
+        boolean mailed = emailService.sendFriendApprovalEmail(
+                prefs.getPartnerEmail(), user.getEmail(), featureLabel.trim(), code);
+        if (!mailed) {
+            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,
+                    "Approval email could not be sent. Check your email settings and try again.");
+        }
+        return Map.of(
+                "partnerEmail", prefs.getPartnerEmail(),
+                "label", featureLabel.trim(),
+                "at", at
+        );
+    }
+
+    public Map<String, Object> verifyFriendApproval(AppUser user, String code) {
+        return verifyFriendApproval(user, code, null);
+    }
+
+    // Deliberately not transactional: failed attempts must persist even though an
+    // ApiException is thrown. Each repository save is atomic on its own.
+    public Map<String, Object> verifyFriendApproval(AppUser user, String code, String featureLabel) {
+        UserPreferences prefs = getOrCreatePrefs(user);
+        String submitted = code == null ? "" : code.trim();
+        if (!submitted.matches("^\\d{6}$")) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Enter the 6-digit approval code.");
+        }
+        Map<String, Object> pending = decodeFriendPending(prefs.getPendingFriendJson());
+        if (pending == null) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "No active approval request found.");
+        }
+        long now = System.currentTimeMillis();
+        long at = ((Number) pending.get("at")).longValue();
+        long lockedUntil = pending.get("lockedUntil") instanceof Number n ? n.longValue() : 0L;
+        if (lockedUntil > now) {
+            throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,
+                    "Too many incorrect approval codes. Try again later.");
+        }
+        if (now - at > DELAY_MS) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Approval request has expired.");
+        }
+        String pendingLabel = String.valueOf(pending.get("label"));
+        if (featureLabel != null && !featureLabel.isBlank() && !featureLabel.trim().equals(pendingLabel)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Approval code is for a different request.");
+        }
+
+        boolean matches;
+        if (pending.get("codeHash") instanceof String hash && !hash.isBlank()) {
+            matches = passwordEncoder.matches(submitted, hash);
+        } else {
+            // Legacy plaintext pending rows remain valid until used, then are cleared.
+            matches = submitted.equals(pending.get("code"));
+        }
+        if (!matches) {
+            int attempts = pending.get("attempts") instanceof Number n ? n.intValue() : 0;
+            attempts++;
+            long newLock = attempts >= MAX_FRIEND_ATTEMPTS
+                    ? now + FRIEND_LOCK_MINUTES * 60_000L : 0L;
+            if (pending.get("codeHash") == null && pending.get("code") instanceof String legacyCode) {
+                pending.put("codeHash", passwordEncoder.encode(legacyCode));
+                pending.remove("code");
+                pending.put("legacy", false);
+            }
+            pending.put("attempts", attempts);
+            pending.put("lockedUntil", newLock);
+            prefs.setPendingFriendJson(encodeFriendPending(pending));
+            prefsRepo.save(prefs);
+            if (newLock > 0) {
+                throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,
+                        "Too many incorrect approval codes. Try again later.");
+            }
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Incorrect approval code.");
+        }
+
+        prefs.setPendingFriendJson(null);
+        prefsRepo.save(prefs);
+        bumpRuleVersion(user);
+        return Map.of("approved", true);
+    }
+
+    @Transactional
+    public Map<String, Object> startDelay(AppUser user, String featureKey) {
+        String key = (featureKey == null || featureKey.isBlank()) ? "partner" : featureKey.trim();
+        if (key.length() > MAX_FEATURE_KEY_LENGTH) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "featureKey must be at most 60 characters.");
+        }
+        UserPreferences prefs = getOrCreatePrefs(user);
+        Map<String, Long> delays = decodeLongMap(prefs.getPendingDelayJson());
+        long unlockAt = System.currentTimeMillis() + DELAY_MS;
+        delays.put(key, unlockAt);
+        prefs.setPendingDelayJson(encodeLongMap(delays));
+        prefsRepo.save(prefs);
+        bumpRuleVersion(user);
+        return Map.of("featureKey", key, "unlockAt", unlockAt);
+    }
+
+    @Transactional
+    public Map<String, Object> cancelDelay(AppUser user, String featureKey) {
+        String key = (featureKey == null || featureKey.isBlank()) ? "partner" : featureKey.trim();
+        if (key.length() > MAX_FEATURE_KEY_LENGTH) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "featureKey must be at most 60 characters.");
+        }
+        UserPreferences prefs = getOrCreatePrefs(user);
+        Map<String, Long> delays = decodeLongMap(prefs.getPendingDelayJson());
+        Long unlockAt = delays.get(key);
+        if (unlockAt == null) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "No active delay found for this feature.");
+        }
+        if (unlockAt > System.currentTimeMillis()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "The delay is still active.");
+        }
+        delays.remove(key);
+        prefs.setPendingDelayJson(encodeLongMap(delays));
+        prefsRepo.save(prefs);
+        bumpRuleVersion(user);
+        return Map.of("cancelled", true, "featureKey", key);
+    }
+
+    // ---------- Internal Helpers ----------
+
+    private String normalizeEmail(String email) {
+        return email == null ? "" : email.trim().toLowerCase();
+    }
+
+    private void validateEmail(String email) {
+        if (email.isEmpty()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Enter your email address.");
+        }
+        if (email.length() > MAX_EMAIL_LENGTH) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Email address is too long.");
+        }
+        if (!EMAIL_RE.matcher(email).matches()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Enter a valid email address.");
+        }
+    }
+
+    private String generateSixDigitCode() {
+        return String.valueOf(100000 + random.nextInt(900000));
+    }
+
+    private String issueOtp(String email, boolean enforceLimits) {
+        Instant now = Instant.now();
+        EmailOtp rec = otpRepo.findByEmail(email).orElseGet(EmailOtp::new);
+        boolean existing = rec.getEmail() != null;
+
+        if (enforceLimits && existing) {
+            enforceOtpRequestLimits(rec, now);
+        }
+
+        String otp = generateSixDigitCode();
+        rec.setEmail(email);
+        rec.setCodeHash(passwordEncoder.encode(otp));
+        rec.setExpiresAt(now.plus(Math.max(1, otpExpiryMinutes), ChronoUnit.MINUTES));
+        rec.setLastSentAt(now);
+        rec.setAttemptCount(0);
+        rec.setLockedUntil(null);
+
+        if (!existing || !enforceLimits) {
+            rec.setWindowStartedAt(now);
+            rec.setRequestCount(1);
+        } else {
+            if (rec.getWindowStartedAt() == null) {
+                rec.setWindowStartedAt(now);
+            }
+            rec.setRequestCount((rec.getRequestCount() == null ? 0 : rec.getRequestCount()) + 1);
+        }
+
+        otpRepo.save(rec);
+        return otp;
+    }
+
+    private void enforceOtpRequestLimits(EmailOtp rec, Instant now) {
+        if (rec.getLockedUntil() != null && rec.getLockedUntil().isAfter(now)) {
+            throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,
+                    "Too many incorrect attempts. Verification is temporarily locked.");
+        }
+        if (rec.getLastSentAt() != null
+                && rec.getLastSentAt().plus(Math.max(0, otpResendCooldownSeconds), ChronoUnit.SECONDS).isAfter(now)) {
+            throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,
+                    "Please wait before requesting another verification code.");
+        }
+
+        long count = rec.getRequestCount() == null ? 0L : rec.getRequestCount();
+        Instant windowStart = rec.getWindowStartedAt();
+        long windowMinutes = Math.max(1, otpRequestWindowMinutes);
+        if (windowStart == null || !windowStart.plus(windowMinutes, ChronoUnit.MINUTES).isAfter(now)) {
+            rec.setWindowStartedAt(now);
+            rec.setRequestCount(0);
+            count = 0L;
+        }
+        if (count >= Math.max(1, otpMaxRequestsPerWindow)) {
+            throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,
+                    "Too many verification code requests. Please try again later.");
+        }
+    }
+
+    private long otpCooldownUntil(Instant from) {
+        return from.plus(Math.max(0, otpResendCooldownSeconds), ChronoUnit.SECONDS).toEpochMilli();
+    }
+
+    private void enforceResetRequestLimits(PasswordResetToken rec, Instant now) {
+        if (rec.getLockedUntil() != null && rec.getLockedUntil().isAfter(now)) {
+            throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,
+                    "Too many incorrect reset attempts. Password reset is temporarily locked.");
+        }
+        if (rec.getLastSentAt() != null
+                && rec.getLastSentAt().plus(Math.max(0, resetResendCooldownSeconds), ChronoUnit.SECONDS).isAfter(now)) {
+            throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,
+                    "Please wait before requesting another password reset email.");
+        }
+
+        long count = rec.getRequestCount() == null ? 0L : rec.getRequestCount();
+        Instant windowStart = rec.getWindowStartedAt();
+        long windowMinutes = Math.max(1, resetRequestWindowMinutes);
+        if (windowStart == null || !windowStart.plus(windowMinutes, ChronoUnit.MINUTES).isAfter(now)) {
+            rec.setWindowStartedAt(now);
+            rec.setRequestCount(0);
+            count = 0L;
+        }
+        if (count >= Math.max(1, resetMaxRequestsPerWindow)) {
+            throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,
+                    "Too many password reset requests. Please try again later.");
+        }
+    }
+
+    private String generateResetToken() {
+        byte[] bytes = new byte[32];
+        random.nextBytes(bytes);
+        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
+    }
+
+    private String hashResetToken(String token) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256")
+                    .digest(token.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 is unavailable", ex);
+        }
+    }
+
+    private void validateNewPassword(String password, String confirmPassword) {
+        if (password == null || password.length() < 8) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Password must be at least 8 characters.");
+        }
+        if (password.length() > MAX_PASSWORD_LENGTH) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Password must be at most 128 characters.");
+        }
+        if (!password.equals(confirmPassword)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Passwords do not match.");
+        }
+    }
+
+    private String createSession(AppUser user) {
+        byte[] bytes = new byte[32];
+        random.nextBytes(bytes);
+        String token = HexFormat.of().formatHex(bytes);
+        UserSession session = new UserSession();
+        session.setToken(token);
+        session.setUser(user);
+        session.setExpiresAt(Instant.now().plus(30, ChronoUnit.DAYS));
+        sessionRepo.save(session);
+        return token;
+    }
+
+    private UserPreferences getOrCreatePrefs(AppUser user) {
+        return prefsRepo.findById(user.getId()).orElseGet(() -> {
+            UserPreferences p = new UserPreferences();
+            p.setUser(userRepo.getReferenceById(user.getId()));
+            return prefsRepo.save(p);
+        });
+    }
+
+    private long bumpRuleVersion(AppUser user) {
+        UserPreferences prefs = getOrCreatePrefs(user);
+        long next = Math.max(1L, prefs.getRuleVersion()) + 1L;
+        prefs.setRuleVersion(next);
+        prefsRepo.save(prefs);
+        return next;
+    }
+
+    private void applyScreenValidation(UserPreferences prefs, Map<?, ?> scr) {
+        if (scr.containsKey("msg")) {
+            String msg = scr.get("msg") == null ? "" : String.valueOf(scr.get("msg")).trim();
+            if (msg.isEmpty() || msg.length() > 80) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "Blocked screen message must be 1–80 characters.");
+            }
+            prefs.setScreenMsg(msg);
+        }
+        if (scr.containsKey("count")) {
+            Object rawCount = scr.get("count");
+            int c;
+            if (rawCount instanceof Number num) {
+                c = num.intValue();
+            } else {
+                try { c = Integer.parseInt(String.valueOf(rawCount)); }
+                catch (NumberFormatException ex) { c = -1; }
+            }
+            if (c < 1 || c > 60) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "Countdown must be a whole number from 1 to 60.");
+            }
+            prefs.setScreenCount(c);
+        }
+        if (scr.containsKey("redirect")) {
+            String redir = scr.get("redirect") == null ? "" : String.valueOf(scr.get("redirect")).trim();
+            if (!redir.isEmpty()) {
+                try {
+                    URI uri = URI.create(redir);
+                    String scheme = uri.getScheme();
+                    if (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme)) {
+                        throw new IllegalArgumentException();
+                    }
+                } catch (Exception ex) {
+                    throw new ApiException(HttpStatus.BAD_REQUEST, "Redirect must be a valid http(s) URL.");
+                }
+            }
+            prefs.setScreenRedirect(redir);
+        }
+    }
+
+    private Map<String, String> captureRuleCategories(AppUser user) {
+        Map<String, String> categories = new HashMap<>();
+        for (BlockRule rule : ruleRepo.findByUserIdOrderByCreatedAtDesc(user.getId())) {
+            if (rule.getCategory() != null && rule.getRuleValue() != null) {
+                categories.putIfAbsent(rule.getListType().name() + ":" + rule.getItemType().name() + ":"
+                        + rule.getRuleValue().toLowerCase(), rule.getCategory());
+            }
+        }
+        return categories;
+    }
+
+    private void saveRulesForType(AppUser user, Object rawMap, BlockRule.ListType listType,
+                                  Map<String, String> previousCategories) {
+        if (!(rawMap instanceof Map<?, ?> m)) return;
+        saveRuleItems(user, m.get("apps"), listType, BlockRule.ItemType.APP, previousCategories);
+        saveRuleItems(user, m.get("sites"), listType, BlockRule.ItemType.SITE, previousCategories);
+    }
+
+    private void saveRuleItems(AppUser user, Object rawList, BlockRule.ListType listType,
+                               BlockRule.ItemType itemType, Map<String, String> previousCategories) {
+        if (!(rawList instanceof List<?> items)) return;
+        if (items.size() > MAX_LIST_ITEMS) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Too many list items. Maximum is 200.");
+        }
+        Set<String> seen = new HashSet<>();
+        Instant base = Instant.now();
+        int idx = 0;
+        for (Object item : items) {
+            String n = normalizeListItem(itemType, item == null ? "" : String.valueOf(item));
+            if (n != null && seen.add(n.toLowerCase())) {
+                BlockRule rule = new BlockRule();
+                rule.setUser(userRepo.getReferenceById(user.getId()));
+                rule.setListType(listType);
+                rule.setItemType(itemType);
+                rule.setRuleValue(n);
+                String key = listType.name() + ":" + itemType.name() + ":" + n.toLowerCase();
+                rule.setCategory(previousCategories.get(key));
+                rule.setCreatedAt(base.minusMillis(idx++));
+                ruleRepo.save(rule);
+            }
+        }
+    }
+
+    private BlockRule.ListType parseListType(String raw) {
+        if ("block".equalsIgnoreCase(raw)) return BlockRule.ListType.BLOCK;
+        if ("white".equalsIgnoreCase(raw)) return BlockRule.ListType.WHITE;
+        throw new ApiException(HttpStatus.BAD_REQUEST, "listType must be block or white.");
+    }
+
+    private BlockRule.ItemType parseItemType(String raw) {
+        if ("app".equalsIgnoreCase(raw) || "apps".equalsIgnoreCase(raw)) return BlockRule.ItemType.APP;
+        if ("site".equalsIgnoreCase(raw) || "sites".equalsIgnoreCase(raw)) return BlockRule.ItemType.SITE;
+        throw new ApiException(HttpStatus.BAD_REQUEST, "itemType must be apps or sites.");
+    }
+
+    private String normalizeListItem(BlockRule.ItemType itemType, String raw) {
+        String v = raw == null ? "" : raw.trim();
+        if (v.isEmpty() || v.length() > 120) return null;
+        if (itemType == BlockRule.ItemType.APP) return v;
+        String d = v.toLowerCase().replaceFirst("^https?://", "").replaceFirst("^www\\.", "").split("[/?#]")[0];
+        if (d.matches("^[a-z0-9-]+(\\.[a-z0-9-]+)+$")) return d;
+        return v.matches("^\\S+$") ? v.toLowerCase() : null;
+    }
+
+    private boolean matchesRule(BlockRule rule, String cleanUrl, String domain) {
+        return matchesSiteOrKeyword(rule.getRuleValue(), cleanUrl, domain, rule.isMatchWholeWord());
+    }
+
+    private boolean matchesSiteOrKeyword(String entry, String cleanUrl, String domain) {
+        return matchesSiteOrKeyword(entry, cleanUrl, domain, false);
+    }
+
+    private boolean matchesSiteOrKeyword(String entry, String cleanUrl, String domain, boolean wholeWord) {
+        String e = entry.toLowerCase();
+        if (e.contains(".")) {
+            return domain.equals(e) || domain.endsWith("." + e);
+        }
+        if (!wholeWord) {
+            return cleanUrl.contains(e);
+        }
+        return Pattern.compile("(?<![a-z0-9])" + Pattern.quote(e) + "(?![a-z0-9])")
+                .matcher(cleanUrl.toLowerCase()).find();
+    }
+
+    private boolean isScheduleActiveNow(BlockingSchedule sched) {
+        if (!sched.isEnabled()) return false;
+        LocalDateTime now = LocalDateTime.now();
+        String today = now.getDayOfWeek().name().substring(0, 3);
+        if (sched.getDaysOfWeek() != null && !sched.getDaysOfWeek().isBlank()) {
+            List<String> days = Arrays.stream(sched.getDaysOfWeek().split(","))
+                    .map(String::trim).map(String::toUpperCase).toList();
+            if (!days.isEmpty() && !days.contains(today)) return false;
+        }
+        LocalTime cur = now.toLocalTime();
+        LocalTime start;
+        LocalTime end;
+        try {
+            start = LocalTime.parse(sched.getStartTime());
+            end = LocalTime.parse(sched.getEndTime());
+        } catch (RuntimeException ex) {
+            return false;
+        }
+        if (!start.isAfter(end)) {
+            return !cur.isBefore(start) && !cur.isAfter(end);
+        }
+        return !cur.isBefore(start) || !cur.isAfter(end);
+    }
+
+    private Map<String, Object> buildUserState(AppUser user, UserPreferences prefs) {
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("ruleVersion", Math.max(1L, prefs.getRuleVersion()));
+        res.put("toggles", decodeBooleanMap(prefs.getTogglesJson()));
+        res.put("lists", getLists(user));
+        res.put("ruleDetails", ruleDetails(user));
+        res.put("partnerMode", prefs.getPartnerMode());
+        res.put("partnerEmail", prefs.getPartnerEmail());
+        res.put("pending", buildPendingMap(prefs));
+        res.put("screen", buildScreenMap(prefs));
+        res.put("schedules", getSchedules(user));
+        res.put("focus", getActiveFocus(user));
+        return res;
+    }
+
+    private Map<String, Object> buildScreenMap(UserPreferences prefs) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("msg", prefs.getScreenMsg());
+        m.put("count", prefs.getScreenCount());
+        m.put("redirect", prefs.getScreenRedirect());
+        return m;
+    }
+
+    private Map<String, Object> buildPendingMap(UserPreferences prefs) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("friend", sanitizeFriendPending(prefs.getPendingFriendJson()));
+        m.put("delay", decodeLongMap(prefs.getPendingDelayJson()));
+        return m;
+    }
+
+    private Map<String, Object> toScheduleMap(BlockingSchedule s) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", s.getId());
+        m.put("name", s.getName());
+        m.put("startTime", s.getStartTime());
+        m.put("endTime", s.getEndTime());
+        m.put("daysOfWeek", s.getDaysOfWeek().isBlank() ? List.of() : Arrays.asList(s.getDaysOfWeek().split(",")));
+        m.put("categories", s.getCategories().isBlank() ? List.of() : Arrays.asList(s.getCategories().split(",")));
+        m.put("enabled", s.isEnabled());
+        m.put("createdAt", s.getCreatedAt().toString());
+        return m;
+    }
+
+    private Map<String, Object> toFocusMap(FocusSession f) {
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("id", f.getId());
+        m.put("durationMinutes", f.getDurationMinutes());
+        m.put("startTime", f.getStartTime());
+        m.put("endTime", f.getEndTime());
+        return m;
+    }
+
+    private void applyRuleOptions(BlockRule rule, Map<String, ?> options) {
+        if (options == null) {
+            return;
+        }
+        Object enabled = options.get("enabled");
+        if (enabled != null) {
+            rule.setEnabled(Boolean.parseBoolean(String.valueOf(enabled)));
+        }
+        Object wholeWord = options.get("matchWholeWord");
+        if (wholeWord != null) {
+            rule.setMatchWholeWord(Boolean.parseBoolean(String.valueOf(wholeWord)));
+        }
+        Object priority = options.get("priority");
+        if (priority != null) {
+            try {
+                int p = Integer.parseInt(String.valueOf(priority).trim());
+                if (p < 0 || p > 10000) {
+                    throw new NumberFormatException();
+                }
+                rule.setPriority(p);
+            } catch (NumberFormatException ex) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "priority must be a whole number from 0 to 10000.");
+            }
+        }
+        Object scope = options.get("deviceScope");
+        if (scope != null) {
+            String s = String.valueOf(scope).trim().toLowerCase();
+            if (!VALID_DEVICE_SCOPES.contains(s)) {
+                throw new ApiException(HttpStatus.BAD_REQUEST,
+                        "deviceScope must be one of: all, android, windows, browser.");
+            }
+            rule.setDeviceScope(s);
+        }
+    }
+
+    private List<Map<String, Object>> ruleDetails(AppUser user) {
+        return ruleRepo.findByUserIdOrderByCreatedAtDesc(user.getId()).stream().map(r -> {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("id", r.getId());
+            m.put("listType", r.getListType().name().toLowerCase());
+            m.put("itemType", r.getItemType().name().toLowerCase());
+            m.put("value", r.getRuleValue());
+            m.put("category", r.getCategory());
+            m.put("enabled", r.isEnabled());
+            m.put("priority", r.getPriority());
+            m.put("source", r.getSource());
+            m.put("matchWholeWord", r.isMatchWholeWord());
+            m.put("deviceScope", r.getDeviceScope());
+            m.put("createdAt", r.getCreatedAt() == null ? null : r.getCreatedAt().toString());
+            m.put("updatedAt", r.getUpdatedAt() == null ? null : r.getUpdatedAt().toString());
+            return m;
+        }).toList();
+    }
+
+    private String normalizeCategory(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String value = raw.trim();
+        if (value.length() > MAX_LABEL_LENGTH) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "category must be at most 80 characters.");
+        }
+        return value;
+    }
+
+    private String joinDays(Object raw) {
+        if (raw instanceof List<?> list && !list.isEmpty()) {
+            if (list.size() > VALID_DAYS.size()) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "Too many days of the week.");
+            }
+            String joined = String.join(",", list.stream()
+                    .map(x -> String.valueOf(x).trim().toUpperCase())
+                    .filter(VALID_DAYS::contains)
+                    .distinct()
+                    .toList());
+            if (!joined.isEmpty()) return joined;
+        }
+        return "MON,TUE,WED,THU,FRI";
+    }
+
+    private String joinCategories(Object raw) {
+        if (raw instanceof List<?> list && !list.isEmpty()) {
+            if (list.size() > VALID_TOGGLES.size()) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "Too many categories.");
+            }
+            return String.join(",", list.stream().map(String::valueOf).filter(VALID_TOGGLES::contains).toList());
+        }
+        return "";
+    }
+
+    private Map<String, Boolean> decodeBooleanMap(String raw) {
+        Map<String, Boolean> map = new LinkedHashMap<>();
+        for (String k : VALID_TOGGLES) map.put(k, false);
+        if (raw == null || raw.isBlank()) return map;
+        String trimmed = raw.trim();
+        if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+            trimmed = trimmed.substring(1, trimmed.length() - 1);
+            for (String part : trimmed.split(",")) {
+                String[] kv = part.split(":", 2);
+                if (kv.length == 2) {
+                    String k = kv[0].trim().replaceAll("^\"|\"$", "");
+                    if (VALID_TOGGLES.contains(k)) {
+                        map.put(k, Boolean.parseBoolean(kv[1].trim()));
+                    }
+                }
+            }
+        }
+        return map;
+    }
+
+    private String encodeBooleanMap(Map<String, Boolean> map) {
+        StringBuilder sb = new StringBuilder("{");
+        boolean first = true;
+        for (Map.Entry<String, Boolean> e : map.entrySet()) {
+            if (!first) sb.append(',');
+            first = false;
+            sb.append('"').append(e.getKey()).append("\":").append(Boolean.TRUE.equals(e.getValue()));
+        }
+        return sb.append('}').toString();
+    }
+
+    private Map<String, Long> decodeLongMap(String raw) {
+        Map<String, Long> map = new LinkedHashMap<>();
+        if (raw == null || raw.isBlank()) return map;
+        String trimmed = raw.trim();
+        if (trimmed.startsWith("{") && trimmed.endsWith("}")) {
+            trimmed = trimmed.substring(1, trimmed.length() - 1);
+            for (String part : trimmed.split(",")) {
+                String[] kv = part.split(":", 2);
+                if (kv.length == 2) {
+                    String k = kv[0].trim().replaceAll("^\"|\"$", "");
+                    try {
+                        map.put(k, Long.parseLong(kv[1].trim()));
+                    } catch (NumberFormatException ignored) {}
+                }
+            }
+        }
+        return map;
+    }
+
+    private String encodeLongMap(Map<String, Long> map) {
+        StringBuilder sb = new StringBuilder("{");
+        boolean first = true;
+        for (Map.Entry<String, Long> e : map.entrySet()) {
+            if (!first) sb.append(',');
+            first = false;
+            sb.append('"').append(e.getKey().replace("\"", "")).append("\":").append(e.getValue());
+        }
+        return sb.append('}').toString();
+    }
+
+    private String encodeFriendPending(String codeHash, String label, long at) {
+        Map<String, Object> pending = new LinkedHashMap<>();
+        pending.put("codeHash", codeHash);
+        pending.put("label", label);
+        pending.put("at", at);
+        pending.put("attempts", 0);
+        pending.put("lockedUntil", 0L);
+        return encodeFriendPending(pending);
+    }
+
+    private String encodeFriendPending(Map<String, Object> pending) {
+        long at = pending.get("at") instanceof Number n ? n.longValue() : System.currentTimeMillis();
+        String label = String.valueOf(pending.getOrDefault("label", ""));
+        if (Boolean.TRUE.equals(pending.get("legacy")) && pending.get("code") != null) {
+            return pending.get("code") + "|" + at + "|" + label;
+        }
+        Object hash = pending.get("codeHash") != null ? pending.get("codeHash") : pending.get("code");
+        int attempts = pending.get("attempts") instanceof Number n ? n.intValue() : 0;
+        long lockedUntil = pending.get("lockedUntil") instanceof Number n ? n.longValue() : 0L;
+        String encodedLabel = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString(label.getBytes(StandardCharsets.UTF_8));
+        return "v2|" + hash + "|" + at + "|" + encodedLabel + "|" + attempts + "|" + lockedUntil;
+    }
+
+    private Map<String, Object> decodeFriendPending(String raw) {
+        if (raw == null || raw.isBlank()) return null;
+        String[] parts = raw.split("\\|", 6);
+        try {
+            Map<String, Object> m = new LinkedHashMap<>();
+            if ("v2".equals(parts[0]) && parts.length >= 6) {
+                m.put("codeHash", parts[1]);
+                m.put("at", Long.parseLong(parts[2]));
+                m.put("label", new String(Base64.getUrlDecoder().decode(parts[3]), StandardCharsets.UTF_8));
+                m.put("attempts", parseIntSafe(parts[4]));
+                m.put("lockedUntil", parseLongSafe(parts[5]));
+                return m;
+            }
+            if (parts.length >= 3) {
+                m.put("code", parts[0]);
+                m.put("at", Long.parseLong(parts[1]));
+                m.put("label", parts[2]);
+                m.put("attempts", 0);
+                m.put("lockedUntil", 0L);
+                m.put("legacy", true);
+                return m;
+            }
+            return null;
+        } catch (IllegalArgumentException ex) {
+            return null;
+        }
+    }
+
+    private static int parseIntSafe(String value) {
+        try { return Integer.parseInt(value); } catch (RuntimeException ex) { return 0; }
+    }
+
+    private static long parseLongSafe(String value) {
+        try { return Long.parseLong(value); } catch (RuntimeException ex) { return 0L; }
+    }
+
+    private Map<String, Object> sanitizeFriendPending(String raw) {
+        Map<String, Object> pending = decodeFriendPending(raw);
+        if (pending == null) return null;
+        Map<String, Object> m = new LinkedHashMap<>();
+        m.put("label", pending.get("label"));
+        m.put("at", pending.get("at"));
+        return m;
+    }
+}

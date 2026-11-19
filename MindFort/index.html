@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#f6f7f9">
+  <title>MindFort</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23ef5b4e'%3E%3Cpath d='M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+
+<header class="topbar"><svg class="logo"><use href="#i-logo"/></svg><span>MindFort</span></header>
+
+<main class="page" id="page">
+
+  <!-- BLOCKING -->
+  <section id="view-blocking" class="view" hidden>
+    <h1 class="page-title">Blocking</h1>
+
+    <div class="card partner" id="partnerCard">
+      <div class="row p-head">
+        <button type="button" class="p-toggle" id="partnerToggle" aria-expanded="false" aria-controls="partnerBody">
+          <svg class="ic ic-lg fill"><use href="#i-people"/></svg>
+          <span class="p-title">
+            <span class="label big">Accountability Partner</span>
+            <small class="p-summary muted-t" id="partnerSummary">Not set</small>
+          </span>
+          <svg class="ic p-chev" aria-hidden="true"><use href="#i-chev"/></svg>
+        </button>
+        <button type="button" class="info" id="partnerInfo" aria-label="About accountability partner"><svg class="ic"><use href="#i-info"/></svg></button>
+      </div>
+      <div class="p-body" id="partnerBody" inert>
+        <div class="p-body-in">
+          <div class="row p-status">
+            <span class="label muted-t" id="partnerName">Not set</span>
+            <button class="pill pill-outline" id="btnPartner" hidden>Turn off</button>
+          </div>
+          <div class="opts" id="partnerOptions" role="radiogroup" aria-label="Accountability partner type"></div>
+        </div>
+      </div>
+    </div>
+
+    <div id="sections"></div>
+  </section>
+
+  <!-- BLOCKLIST -->
+  <section id="view-blocklist" class="view view-narrow" hidden>
+    <h1 class="page-title">Blocklist</h1>
+    <div class="seg seg-main" id="segMain" role="tablist">
+      <button role="tab" data-v="block" class="on">Blocklist</button>
+      <button role="tab" data-v="white">Whitelist</button>
+    </div>
+    <div class="seg seg-sub" id="segSub" role="tablist">
+      <button role="tab" data-v="apps" class="on">Apps (0)</button>
+      <button role="tab" data-v="sites">Keywords/websites (0)</button>
+    </div>
+    <ul class="items" id="items"></ul>
+    <p class="empty" id="empty">Empty List</p>
+  </section>
+
+  <!-- ACCOUNT -->
+  <section id="view-account" class="view view-narrow" hidden>
+    <h1 class="page-title">Account</h1>
+
+    <div class="card acct" id="acctOut">
+      <h2 class="auth-title" id="authTitle">Create Account</h2>
+      <form id="authForm" novalidate>
+        <label class="field">Email
+          <input id="authEmail" type="email" autocomplete="email" inputmode="email" placeholder="you@example.com">
+        </label>
+        <label class="field">Password
+          <input id="authPass" type="password" autocomplete="new-password" placeholder="At least 8 characters">
+        </label>
+        <p class="form-msg err" id="authErr" role="alert" hidden></p>
+        <p class="form-msg ok" id="authOk" role="status" hidden></p>
+        <p class="auth-switch" id="forgotRow" hidden>
+          <button type="button" class="auth-link" id="btnForgot">Forgot Password?</button>
+        </p>
+        <button class="btn" type="submit" id="authSubmit">Create Account</button>
+      </form>
+      <p class="auth-switch" id="authSwitch">
+        <span id="authSwitchText">Already have an account?</span>
+        <button type="button" class="auth-link" id="authSwitchBtn">Login</button>
+      </p>
+      <p class="acct-note" id="authNote"></p>
+    </div>
+
+    <div class="card acct" id="otpPanel" hidden>
+      <h2 class="auth-title" id="otpTitle">Verify email</h2>
+      <p class="acct-notice" id="otpNotice" role="status"></p>
+      <form id="otpForm" novalidate>
+        <label class="field">6-digit code
+          <input id="otpCode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" placeholder="000000">
+        </label>
+        <p class="form-msg err" id="otpErr" role="alert" hidden></p>
+        <p class="form-msg ok" id="otpOk" role="status" hidden></p>
+        <button class="btn" type="submit" id="otpSubmit">Verify code</button>
+      </form>
+      <p class="auth-switch">
+        <button type="button" class="auth-link" id="otpResend">Resend OTP</button>
+        <span id="otpCooldown"></span>
+      </p>
+      <p class="auth-switch">
+        <button type="button" class="auth-link" id="otpBack">Back to login</button>
+      </p>
+    </div>
+
+    <div class="card acct" id="resetPanel" hidden>
+      <h2 class="auth-title" id="resetTitle">Forgot password</h2>
+      <form id="resetRequestForm" novalidate>
+        <label class="field">Registered email
+          <input id="resetEmail" type="email" autocomplete="email" inputmode="email" placeholder="you@example.com">
+        </label>
+        <p class="form-msg err" id="resetErr" role="alert" hidden></p>
+        <p class="form-msg ok" id="resetOk" role="status" hidden></p>
+        <button class="btn" type="submit" id="resetRequestSubmit">Send reset token</button>
+      </form>
+      <form id="resetForm" novalidate hidden>
+        <label class="field">Reset token from email
+          <input id="resetToken" type="text" autocomplete="off" placeholder="Paste the token">
+        </label>
+        <label class="field">New password
+          <input id="resetNewPass" type="password" autocomplete="new-password" placeholder="At least 8 characters">
+        </label>
+        <label class="field">Confirm password
+          <input id="resetConfirm" type="password" autocomplete="new-password" placeholder="Repeat new password">
+        </label>
+        <p class="form-msg err" id="resetErr2" role="alert" hidden></p>
+        <p class="form-msg ok" id="resetOk2" role="status" hidden></p>
+        <button class="btn" type="submit" id="resetSubmit">Reset password</button>
+      </form>
+      <p class="auth-switch">
+        <button type="button" class="auth-link" id="resetBack">Back to login</button>
+      </p>
+    </div>
+
+    <div class="card acct" id="acctIn" hidden>
+      <div class="profile">
+        <span class="avatar" id="acctAvatar">M</span>
+        <div class="profile-t">
+          <strong id="acctEmail">email</strong>
+          <small id="acctMeta"></small>
+        </div>
+      </div>
+      <p class="acct-notice" id="acctNotice" role="status" hidden></p>
+      <div class="acct-actions">
+        <button class="btn btn-quiet" id="btnVerifyEmail" hidden>Verify email (OTP)</button>
+        <button class="btn" id="btnLogout">Logout</button>
+        <button class="btn btn-quiet" id="btnDeleteAcct">Delete account</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- FOOTER -->
+  <footer class="footer">
+    <div class="footer-brand"><svg class="logo"><use href="#i-logo"/></svg><span>MindFort</span></div>
+    <p class="footer-tag">Block distractions. Rebuild focus. Own your time.</p>
+    <p class="footer-copy">&copy; <span id="year">2026</span> MindFort. All rights reserved.</p>
+  </footer>
+
+</main>
+
+<!-- floating buttons -->
+<button class="fab fab-ext" id="fabFocus" hidden><svg class="ic"><use href="#i-clock"/></svg><span id="fabFocusText">Focus Mode</span></button>
+<button class="fab fab-sq" id="fabAdd" aria-label="Add" hidden><svg class="ic"><use href="#i-plus"/></svg></button>
+
+<!-- bottom navigation -->
+<nav class="tabbar" aria-label="Main navigation">
+  <div class="tabbar-in">
+    <div class="brand"><svg class="logo"><use href="#i-logo"/></svg><span>MindFort</span></div>
+    <a href="#blocking" data-view="blocking" class="tab"><span class="tab-ic"><svg class="ic"><use href="#i-ban"/></svg></span><span class="tab-l">Blocking</span></a>
+    <a href="#blocklist" data-view="blocklist" class="tab"><span class="tab-ic"><svg class="ic fill"><use href="#i-list"/></svg></span><span class="tab-l">Blocklist</span></a>
+    <a href="#account" data-view="account" class="tab"><span class="tab-ic"><svg class="ic fill"><use href="#i-user"/></svg></span><span class="tab-l">Account</span></a>
+  </div>
+</nav>
+
+<dialog id="dlg">
+  <form method="dialog" id="dlgForm">
+    <h3 id="dlgTitle"></h3>
+    <p id="dlgBody"></p>
+    <input id="dlgInput" type="text" hidden>
+    <p class="err" id="dlgErr" hidden></p>
+    <div class="dlg-actions">
+      <button type="button" class="pill pill-outline" id="dlgCancel">Cancel</button>
+      <button type="submit" class="pill pill-solid" id="dlgOk">OK</button>
+    </div>
+  </form>
+</dialog>
+<div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <defs>
+    <symbol id="i-logo" viewBox="0 0 24 24"><path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z" fill="#ef5b4e"/><path d="M8.6 12.2l2.5 2.5 4.4-4.9" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-user" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4.2"/><path d="M3.8 20.5c.4-4.3 3.7-6.6 8.2-6.6s7.8 2.3 8.2 6.6z"/></symbol>
+    <symbol id="i-ban" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M5.6 5.6l12.8 12.8" stroke="currentColor" stroke-width="2" fill="none"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="M3 5.5h3v2H3zm5 0h13v2H8zm-5 5.5h3v2H3zm5 0h13v2H8zm-5 5.5h3v2H3zm5 0h13v2H8z"/></symbol>
+    <symbol id="i-people" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.4"/><path d="M2 19c0-3.3 3-5.4 7-5.4s7 2.1 7 5.4v1H2z"/><circle cx="17" cy="9" r="2.6"/><path d="M17.5 13.4c2.7.2 4.5 1.9 4.5 4.6v2h-4v-1.5c0-2-.3-3.6-.5-5.1z"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 11v6" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/><circle cx="12" cy="7.6" r="1.3" fill="currentColor" stroke="none"/></symbol>
+    <symbol id="i-pencil" viewBox="0 0 24 24"><path d="M3 17.3V21h3.7L17.8 9.9l-3.7-3.7zM20.7 7a1 1 0 0 0 0-1.4l-2.3-2.3a1 1 0 0 0-1.4 0l-1.8 1.8 3.7 3.7z"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8.2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M2.8 11h16.4M11 2.8c-3 3.3-3 13.1 0 16.4M11 2.8c3 3.3 3 13.1 0 16.4" fill="none" stroke="currentColor" stroke-width="1.8"/><rect x="14" y="14.5" width="8" height="6.5" rx="1.4" stroke="none"/><path d="M15.7 14.5v-1.4a2.3 2.3 0 0 1 4.6 0v1.4" fill="none" stroke="currentColor" stroke-width="1.6"/></symbol>
+    <symbol id="i-phone" viewBox="0 0 24 24"><rect x="5" y="2.5" width="11" height="19" rx="2.4" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="17" cy="16.5" r="4.4" fill="currentColor" stroke="none"/><path d="M15.2 14.7l3.6 3.6" stroke="#5a5f6b" stroke-width="1.6"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9" fill="none" stroke="currentColor" stroke-width="2"/><path d="M12 7v5.2l3.4 2" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-mail" viewBox="0 0 24 24"><path d="M2.5 5h19v14h-19z" /><path d="M3 6l9 7 9-7" fill="none" stroke="#f96060" stroke-width="1.8" stroke-linejoin="round"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" fill="none"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M5 7h14M10 11v6M14 11v6M6.5 7l1 13h9l1-13M9.5 7V4h5v3" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-uninstall" viewBox="0 0 24 24"><path d="M9 3h6l1 1.5h4V7H4V4.5h4z"/><path d="M5.5 8.5h13V20a1.5 1.5 0 0 1-1.5 1.5H7A1.5 1.5 0 0 1 5.5 20z"/><path d="M9.5 12l5 5m0-5l-5 5" stroke="#f8f9fb" stroke-width="1.8" stroke-linecap="round"/></symbol>
+    <symbol id="i-login" viewBox="0 0 24 24"><path d="M3 12h11m-4-4.5l4.5 4.5-4.5 4.5M13 4h6.5a1.5 1.5 0 0 1 1.5 1.5v13a1.5 1.5 0 0 1-1.5 1.5H13" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 4.5 5.8V12c0 4.3 3.1 7.7 7.5 9 4.4-1.3 7.5-4.7 7.5-9V5.8z" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linejoin="round"/></symbol>
+    <symbol id="i-update" viewBox="0 0 24 24"><path d="M20.5 12A8.5 8.5 0 1 1 17 5.2" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"/><path d="M17.8 2v4.6h-4.6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/><path d="M12 7.5V12l3 1.8" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+    <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 2.5l2.9 6 6.6.9-4.8 4.6 1.2 6.5L12 17.4l-5.9 3.1 1.2-6.5L2.5 9.4l6.6-.9z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  </defs>
+</svg>
+<script src="js/config.js"></script>
+<script src="js/auth.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
