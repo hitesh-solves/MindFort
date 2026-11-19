@@ -75,6 +75,7 @@
   window.MFAuth = {
     mode: () => (API ? 'api' : 'local'),
     current: () => user,
+    token: () => read(TOKEN),
     request: (path, method = 'GET', body) => call(path, method, body),
 
     async init() {
