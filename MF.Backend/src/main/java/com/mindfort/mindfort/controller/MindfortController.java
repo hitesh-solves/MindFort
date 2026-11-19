@@ -213,4 +213,29 @@ public class MindfortController {
     public Map<String, Object> cancelDelay(Authentication auth, @RequestBody Map<String, String> body) {
         return service.cancelDelay(requireUser(auth), body.get("featureKey"));
     }
+
+    @GetMapping("/accountability/friends")
+    public Map<String, Object> listFriends(Authentication auth) {
+        return service.listFriends(requireUser(auth));
+    }
+
+    @PostMapping("/accountability/friends/invite")
+    public Map<String, Object> inviteFriend(Authentication auth, @RequestBody Map<String, String> body) {
+        return service.inviteFriend(requireUser(auth), body.get("email"));
+    }
+
+    @PostMapping("/accountability/friends/{id}/accept")
+    public Map<String, Object> acceptFriend(Authentication auth, @PathVariable String id) {
+        return service.respondToInvitation(requireUser(auth), id, true);
+    }
+
+    @PostMapping("/accountability/friends/{id}/reject")
+    public Map<String, Object> rejectFriend(Authentication auth, @PathVariable String id) {
+        return service.respondToInvitation(requireUser(auth), id, false);
+    }
+
+    @DeleteMapping("/accountability/friends/{id}")
+    public Map<String, Object> removeFriend(Authentication auth, @PathVariable String id) {
+        return service.removeFriend(requireUser(auth), id);
+    }
 }

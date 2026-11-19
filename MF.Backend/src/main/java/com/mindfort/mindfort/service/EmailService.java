@@ -62,6 +62,13 @@ public class EmailService {
                 "MindFort approval request from " + requesterEmail, text);
     }
 
+    public boolean sendFriendInviteEmail(String inviteeEmail, String inviterEmail) {
+        String text = inviterEmail + " invited you to connect as an accountability partner in MindFort.\n\n"
+                + "Open your MindFort dashboard to accept or decline the invitation.";
+        return sendMime("friend invitation email", inviteeEmail,
+                "MindFort friend invitation from " + inviterEmail, text);
+    }
+
     private boolean sendMime(String purpose, String toEmail, String subject, String text) {
         if (!isSmtpConfigured() || mailSender == null) {
             smtpDiagnosticService.recordDelivery(SmtpStatus.NOT_CONFIGURED);

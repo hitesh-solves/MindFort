@@ -1,0 +1,12 @@
+{
+  "manifest_version": 3,
+  "name": "MindFort Web Protection",
+  "version": "0.1.0",
+  "description": "Enforces your MindFort blocking rules in this browser. Browser-level protection only — not system-wide.",
+  "permissions": ["storage", "alarms", "declarativeNetRequest", "tabs"],
+  "host_permissions": ["<all_urls>"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_popup": "popup.html", "default_title": "MindFort" },
+  "options_page": "options.html",
+  "declarative_net_request": { "rule_resources": [] }
+}

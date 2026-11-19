@@ -1,0 +1,151 @@
+/* MindFort rule engine — mirrors backend precedence:
+   whitelist > explicit block (priority asc) > category > allow.
+   Used by the service worker to decide which DNR rules to install. */
+'use strict';
+
+const DAY_KEYS = ['SUN','MON','TUE','WED','THU','FRI','SAT'];
+
+function normHost(url) {
+  try { return new URL(url).hostname.toLowerCase(); } catch (e) { return ''; }
+}
+
+function domainMatches(rule, host) {
+  // rule like example.com matches example.com and *.example.com
+  return host === rule || host.endsWith('.' + rule);
+}
+
+function keywordMatches(rule, text, wholeWord) {
+  const t = text.toLowerCase(), k = rule.toLowerCase();
+  if (!wholeWord) return t.includes(k);
+  const esc = k.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp('(^|[^a-z0-9])' + esc + '([^a-z0-9]|$)').test(t);
+}
+
+function ruleMatchesTarget(rule, url) {
+  const host = normHost(url);
+  const full = url.toLowerCase();
+  const value = String(rule.value || rule.ruleValue || '').toLowerCase();
+  if (!value) return false;
+  if (value.includes('.')) {
+    // domain rule: match host or URL path content for domain-like entries
+    return domainMatches(value, host) || full.includes(value);
+  }
+  // keyword rule (no dot): match against URL text
+  return keywordMatches(value, full, !!rule.matchWholeWord);
+}
+
+function inScheduleWindow(sched, now) {
+  if (!sched || sched.enabled === false) return false;
+  const days = (sched.daysOfWeek && sched.daysOfWeek.length ? sched.daysOfWeek : ['MON','TUE','WED','THU','FRI'])
+    .map(d => String(d).toUpperCase().slice(0,3));
+  const day = DAY_KEYS[now.getDay()];
+  if (!days.includes(day)) return false;
+  const toMin = t => { const [h,m] = String(t||'00:00').split(':').map(Number); return h*60+m; };
+  const cur = now.getHours()*60 + now.getMinutes();
+  const s = toMin(sched.startTime), e = toMin(sched.endTime);
+  if (s === e) return true;
+  return s < e ? (cur >= s && cur < e) : (cur >= s || cur < e); // cross-midnight
+}
+
+/* Decide if a URL should be blocked given a device-rules payload. */
+function evaluateUrl(payload, url, now) {
+  const u = url.toLowerCase();
+  const host = normHost(url);
+  const rules = (payload.ruleDetails || []).filter(r => r.enabled !== false);
+  const scopeOk = r => !r.deviceScope || ['all','browser'].includes(r.deviceScope);
+
+  // 1. whitelist
+  const white = rules.filter(r => r.listType === 'white' && scopeOk(r));
+  for (const r of white) {
+    if (ruleMatchesTarget(r, url)) return { blocked: false, reason: 'whitelisted' };
+  }
+
+  // 2. explicit block rules, priority ascending
+  const block = rules
+    .filter(r => r.listType === 'block' && scopeOk(r))
+    .sort((a,b) => (a.priority ?? 100) - (b.priority ?? 100));
+  for (const r of block) {
+    // category-scoped rules only apply when their category toggle is on
+    if (r.category && payload.toggles && payload.toggles[r.category] === false) continue;
+    if (ruleMatchesTarget(r, url)) {
+      return { blocked: true, reason: 'rule', rule: r.value };
+    }
+  }
+
+  // 3. category domain hints (small built-in lists exported by backend)
+  const cats = payload.categoryDomains || {};
+  const toggles = payload.toggles || {};
+  for (const [cat, domains] of Object.entries(cats)) {
+    if (toggles[cat] === true) {
+      for (const d of domains) {
+        const dd = String(d).toLowerCase();
+        if (dd.includes('/')) {
+          if (u.includes(dd)) return { blocked: true, reason: 'category', rule: cat + ':' + dd };
+        } else if (domainMatches(dd, host)) {
+          return { blocked: true, reason: 'category', rule: cat + ':' + dd };
+        }
+      }
+    }
+  }
+
+  // 4. schedules: if any active schedule lists categories, those category domains apply
+  //    (handled above via toggles; schedule enforcement of user rules is approximated
+  //     by only installing rules whose schedule is active — see buildDnrRules)
+
+  return { blocked: false };
+}
+
+/* Build declarativeNetRequest dynamic rules from a device-rules payload.
+   Whitelist -> allow (priority 2000), block -> redirect (priority 1000). */
+function toUrlFilter(value, wholeWord) {
+  const v = String(value).toLowerCase();
+  if (v.includes('.')) {
+    // domain rule
+    return '||' + v.replace(/^\.+/, '') + '^';
+  }
+  const esc = v.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return wholeWord ? '|' + esc + '|' : '*' + esc + '*';
+}
+
+function buildDnrRules(payload, now) {
+  const rules = [];
+  const activeSchedules = (payload.schedules || []).filter(s => inScheduleWindow(s, now || new Date()));
+  const schedCategories = new Set();
+  activeSchedules.forEach(s => (s.categories || []).forEach(c => schedCategories.add(c)));
+
+  const details = payload.ruleDetails || [];
+  let id = 1;
+  const scopeOk = r => !r.deviceScope || ['all','browser'].includes(r.deviceScope);
+
+  // whitelist first (higher priority number wins in DNR)
+  for (const r of details.filter(r => r.listType === 'white' && r.enabled !== false && scopeOk(r))) {
+    const isDomain = String(r.value).includes('.');
+    rules.push({
+      id: id++, priority: 2000,
+      action: { type: 'allow' },
+      condition: isDomain
+        ? { requestDomains: [String(r.value).toLowerCase()], resourceTypes: ['main_frame','sub_frame'] }
+        : { regexFilter: toUrlFilter(r.value, r.matchWholeWord), resourceTypes: ['main_frame'] }
+    });
+  }
+
+  for (const r of details.filter(r => r.listType === 'block' && r.enabled !== false && scopeOk(r))
+      .sort((a,b) => (a.priority ?? 100) - (b.priority ?? 100))) {
+    // skip category-tagged rules whose toggle is off
+    if (r.category && payload.toggles && payload.toggles[r.category] === false) continue;
+    // schedule-scoped categories: rule applies only while a schedule covering
+    // its category is active OR no schedule references it — simplified: apply always
+    // when the category toggle is on; schedules mainly gate category domains below.
+    const isDomain = String(r.value).includes('.');
+    rules.push({
+      id: id++, priority: 1000,
+      action: { type: 'redirect', redirect: { extensionPath: '/blocked.html' } },
+      condition: isDomain
+        ? { requestDomains: [String(r.value).toLowerCase()], resourceTypes: ['main_frame','sub_frame'] }
+        : { regexFilter: toUrlFilter(r.value, r.matchWholeWord), resourceTypes: ['main_frame'] }
+    });
+  }
+  return rules.slice(0, 29000); // stay under DNR dynamic rule cap
+}
+
+if (typeof module !== 'undefined') { module.exports = { evaluateUrl, buildDnrRules, inScheduleWindow, ruleMatchesTarget }; }

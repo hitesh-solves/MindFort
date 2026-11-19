@@ -73,6 +73,7 @@ public class MindfortService {
     private final BlockRuleRepository ruleRepo;
     private final BlockingScheduleRepository scheduleRepo;
     private final FocusSessionRepository focusRepo;
+    private final FriendInvitationRepository friendRepo;
     private final PasswordEncoder passwordEncoder;
     private final EmailService emailService;
     private final ExternalListService externalListService;
@@ -124,6 +125,7 @@ public class MindfortService {
             BlockRuleRepository ruleRepo,
             BlockingScheduleRepository scheduleRepo,
             FocusSessionRepository focusRepo,
+            FriendInvitationRepository friendRepo,
             PasswordEncoder passwordEncoder,
             EmailService emailService,
             ExternalListService externalListService,
@@ -137,6 +139,7 @@ public class MindfortService {
         this.ruleRepo = ruleRepo;
         this.scheduleRepo = scheduleRepo;
         this.focusRepo = focusRepo;
+        this.friendRepo = friendRepo;
         this.passwordEncoder = passwordEncoder;
         this.emailService = emailService;
         this.externalListService = externalListService;
@@ -422,6 +425,7 @@ public class MindfortService {
         focusRepo.deleteByUserId(uid);
         scheduleRepo.deleteByUserId(uid);
         ruleRepo.deleteByUserId(uid);
+        friendRepo.deleteByInviterIdOrInviteeId(uid, uid);
         prefsRepo.findById(uid).ifPresent(prefsRepo::delete);
         sessionRepo.flush();
         userRepo.deleteById(uid);
@@ -563,6 +567,7 @@ public class MindfortService {
         res.put("toggles", toggles);
         res.put("lists", getLists(user));
         res.put("ruleDetails", ruleDetails(user));
+        res.put("categoryDomains", CATEGORY_DOMAINS);
         res.put("categories", categories);
         res.put("schedules", getSchedules(user));
         res.put("focus", getActiveFocus(user));
@@ -1415,6 +1420,7 @@ public class MindfortService {
         res.put("toggles", decodeBooleanMap(prefs.getTogglesJson()));
         res.put("lists", getLists(user));
         res.put("ruleDetails", ruleDetails(user));
+        res.put("categoryDomains", CATEGORY_DOMAINS);
         res.put("partnerMode", prefs.getPartnerMode());
         res.put("partnerEmail", prefs.getPartnerEmail());
         res.put("pending", buildPendingMap(prefs));
@@ -1677,5 +1683,133 @@ public class MindfortService {
         m.put("label", pending.get("label"));
         m.put("at", pending.get("at"));
         return m;
+    }
+
+    // ---------- Accountability friends (real invitation workflow) ----------
+
+    @Transactional
+    public Map<String, Object> inviteFriend(AppUser inviter, String rawEmail) {
+        String email = normalizeEmail(rawEmail);
+        validateEmail(email);
+        if (email.equalsIgnoreCase(inviter.getEmail())) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "You cannot invite yourself.");
+        }
+        AppUser invitee = userRepo.findByEmail(email)
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND,
+                        "No MindFort account exists for that email. Ask them to sign up first."));
+
+        String a = inviter.getId(), b = invitee.getId();
+        List<FriendInvitation.Status> active = List.of(
+                FriendInvitation.Status.PENDING, FriendInvitation.Status.ACCEPTED);
+        if (friendRepo.existsByInviterIdAndInviteeIdAndStatusIn(a, b, active)
+                || friendRepo.existsByInviterIdAndInviteeIdAndStatusIn(b, a, active)) {
+            throw new ApiException(HttpStatus.CONFLICT,
+                    "An invitation or connection with this person already exists.");
+        }
+        // A pending invite in the opposite direction can simply be accepted by re-inviting? No —
+        // block duplicates both ways; the invitee can accept the existing pending invite instead.
+
+        FriendInvitation inv = new FriendInvitation();
+        inv.setInviter(inviter);
+        inv.setInvitee(invitee);
+        inv.setStatus(FriendInvitation.Status.PENDING);
+        friendRepo.save(inv);
+
+        // Best-effort email notification; failure does not roll back the invitation.
+        try {
+            emailService.sendFriendInviteEmail(email, inviter.getEmail());
+        } catch (Exception ignored) { }
+
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("invited", true);
+        res.put("email", email);
+        res.put("message", "Invitation sent to " + email + ". They can accept it from their dashboard.");
+        return res;
+    }
+
+    @Transactional(readOnly = true)
+    public Map<String, Object> listFriends(AppUser user) {
+        Map<String, Object> res = new LinkedHashMap<>();
+        List<Map<String, Object>> received = new ArrayList<>();
+        for (FriendInvitation inv : friendRepo.findByInviteeIdAndStatusOrderByCreatedAtDesc(
+                user.getId(), FriendInvitation.Status.PENDING)) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("id", inv.getId());
+            m.put("fromEmail", inv.getInviter().getEmail());
+            m.put("createdAt", inv.getCreatedAt().toString());
+            received.add(m);
+        }
+        List<Map<String, Object>> sent = new ArrayList<>();
+        for (FriendInvitation inv : friendRepo.findByInviterIdAndStatusOrderByCreatedAtDesc(
+                user.getId(), FriendInvitation.Status.PENDING)) {
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("id", inv.getId());
+            m.put("toEmail", inv.getInvitee().getEmail());
+            m.put("createdAt", inv.getCreatedAt().toString());
+            sent.add(m);
+        }
+        List<Map<String, Object>> friends = new ArrayList<>();
+        for (FriendInvitation.Status st : List.of(FriendInvitation.Status.ACCEPTED)) {
+            for (FriendInvitation inv : friendRepo.findByStatus(st)) {
+                if (!inv.getInviter().getId().equals(user.getId())
+                        && !inv.getInvitee().getId().equals(user.getId())) {
+                    continue;
+                }
+                boolean outgoing = inv.getInviter().getId().equals(user.getId());
+                AppUser other = outgoing ? inv.getInvitee() : inv.getInviter();
+                Map<String, Object> m = new LinkedHashMap<>();
+                m.put("id", inv.getId());
+                m.put("email", other.getEmail());
+                m.put("direction", outgoing ? "sent" : "received");
+                m.put("since", (inv.getRespondedAt() != null ? inv.getRespondedAt() : inv.getCreatedAt()).toString());
+                friends.add(m);
+            }
+        }
+        res.put("received", received);
+        res.put("sent", sent);
+        res.put("friends", friends);
+        return res;
+    }
+
+    @Transactional
+    public Map<String, Object> respondToInvitation(AppUser user, String id, boolean accept) {
+        FriendInvitation inv = friendRepo.findByIdAndInviteeId(id, user.getId())
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Invitation not found."));
+        if (inv.getStatus() != FriendInvitation.Status.PENDING) {
+            throw new ApiException(HttpStatus.CONFLICT, "This invitation has already been answered.");
+        }
+        inv.setStatus(accept ? FriendInvitation.Status.ACCEPTED : FriendInvitation.Status.REJECTED);
+        inv.setRespondedAt(Instant.now());
+        friendRepo.save(inv);
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("accepted", accept);
+        res.put("email", accept ? inv.getInviter().getEmail() : null);
+        return res;
+    }
+
+    @Transactional
+    public Map<String, Object> removeFriend(AppUser user, String id) {
+        FriendInvitation inv = friendRepo.findById(id)
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Connection not found."));
+        boolean party = inv.getInviter().getId().equals(user.getId())
+                || inv.getInvitee().getId().equals(user.getId());
+        if (!party) {
+            throw new ApiException(HttpStatus.FORBIDDEN, "Not your connection.");
+        }
+        // Pending sent invites can be revoked; accepted friendships or pending received are removed/rejected.
+        if (inv.getStatus() == FriendInvitation.Status.PENDING && inv.getInviter().getId().equals(user.getId())) {
+            inv.setStatus(FriendInvitation.Status.REVOKED);
+            inv.setRespondedAt(Instant.now());
+            friendRepo.save(inv);
+        } else if (inv.getStatus() == FriendInvitation.Status.PENDING) {
+            inv.setStatus(FriendInvitation.Status.REJECTED);
+            inv.setRespondedAt(Instant.now());
+            friendRepo.save(inv);
+        } else {
+            friendRepo.delete(inv);
+        }
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("removed", true);
+        return res;
     }
 }

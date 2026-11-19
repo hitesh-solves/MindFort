@@ -276,6 +276,34 @@
     toast('Incorrect code. Nothing was changed.'); return false;
   }
 
+
+  /* ---------- Accountability friends (real invitation workflow) ---------- */
+  let friendsData = null;
+  async function loadFriends(){
+    const box = $('friendsBox'); if(!box) return;
+    if(!(isApiAuthed() && state.partnerMode === 'friend')){ box.innerHTML=''; friendsData=null; return; }
+    try{ friendsData = await MFAuth.request('/accountability/friends', 'GET'); }
+    catch(e){ box.innerHTML = '<div class="row"><small class="muted-t">Could not load friends: '+(e.message||'')+'</small></div>'; return; }
+    renderFriends();
+  }
+  function friendRow(html){ const d=document.createElement('div'); d.className='row frow'; d.innerHTML=html; return d; }
+  function renderFriends(){
+    const box = $('friendsBox'); if(!box || !friendsData) return;
+    box.innerHTML='';
+    const mk=(t,sub,btns)=>{ const r=friendRow(`<div class="label"><span><span class="name">${t}</span><small>${sub||''}</small></span></div>`); (btns||[]).forEach(b=>{const x=document.createElement('button');x.className='pill pill-outline';x.textContent=b.t;x.onclick=b.fn;r.append(x);}); box.append(r); };
+    (friendsData.received||[]).forEach(f=>mk('Invitation from '+f.fromEmail,'Tap accept to connect as accountability partners.',[
+      {t:'Accept',fn:async()=>{try{await MFAuth.request('/accountability/friends/'+f.id+'/accept','POST',{});toast('Connected with '+f.fromEmail);loadFriends();}catch(e){toast(e.message)}}},
+      {t:'Decline',fn:async()=>{try{await MFAuth.request('/accountability/friends/'+f.id+'/reject','POST',{});loadFriends();}catch(e){toast(e.message)}}}]));
+    (friendsData.friends||[]).forEach(f=>mk('Connected: '+f.email,'Accountability partner'+(f.direction==='sent'?' (you invited)':''),[
+      {t:'Remove',fn:async()=>{if(!(await ask({title:'Remove friend',body:'Remove '+f.email+' from your accountability friends?',ok:'Remove'})))return;try{await MFAuth.request('/accountability/friends/'+f.id,'DELETE');toast('Removed');loadFriends();}catch(e){toast(e.message)}}}]));
+    (friendsData.sent||[]).forEach(f=>mk('Invite pending: '+f.toEmail,'Waiting for them to accept.',[
+      {t:'Revoke',fn:async()=>{try{await MFAuth.request('/accountability/friends/'+f.id,'DELETE');loadFriends();}catch(e){toast(e.message)}}}]));
+    const r=friendRow('<div class="label"><span><span class="name">Invite a friend</span><small>They must have a MindFort account</small></span></div>');
+    const b=document.createElement('button');b.className='pill pill-outline';b.textContent='Invite';
+    b.onclick=async()=>{const v=await ask({title:'Invite friend',body:'Enter their MindFort account email.',input:'friend@example.com',ok:'Send invite'});if(typeof v!=='string')return;try{const res=await MFAuth.request('/accountability/friends/invite','POST',{email:v.trim()});toast(res.message||'Invitation sent');loadFriends();}catch(e){toast(e.message)}};
+    r.append(b);box.append(r);
+  }
+
   /* ---------- Blocking page ---------- */
   function subFor(r){
     if(r.k === 'msg') return state.screen.msg;
@@ -329,6 +357,7 @@
     $('partnerName').textContent = statusText;
     $('btnPartner').hidden = !m;
     const host = $('partnerOptions'); host.innerHTML = '';
+    loadFriends();
     Object.keys(MODES).forEach(k => {
       const b = document.createElement('button'); b.type = 'button'; b.className = 'opt' + (m === k ? ' on' : '');
       b.setAttribute('role','radio'); b.setAttribute('aria-checked', m === k);
