@@ -53,7 +53,7 @@
       const msg = (data && (data.error || data.message)) || ('Request failed (' + res.status + ').');
       const err = new Error(msg);
       err.status = res.status;
-      if (res.status === 401 && path !== '/auth/login' && path !== '/auth/signup') {
+      if (res.status === 401 && !path.startsWith('/auth/')) {
         drop(TOKEN); drop(USER); user = null;
       }
       throw err;
