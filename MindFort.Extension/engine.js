@@ -99,21 +99,53 @@ function evaluateUrl(payload, url, now) {
 /* Build declarativeNetRequest dynamic rules from a device-rules payload.
    Whitelist -> allow (priority 2000), block -> redirect (priority 1000). */
 const SELF_HOSTS = ['localhost','127.0.0.1','[::1]'];
+const DOMAIN_RE = /^(\*\.)?[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+// requestDomains entries must be bare domains (no scheme/path/port).
+// Returns a valid domain string, or null if the value cannot be one.
+function toRequestDomain(value) {
+  let v = String(value).toLowerCase().trim()
+    .replace(/^[a-z][a-z0-9+.-]*:\/\//, '')   // strip scheme
+    .split('/')[0]                            // drop path -> handled by caller as urlFilter
+    .split(':')[0];                           // drop port
+  if (v.startsWith('*.')) v = v.slice(2);
+  return DOMAIN_RE.test(v) ? v : null;
+}
+
 function urlFilterFor(value) {
-  const v = String(value).toLowerCase().replace(/[|^*]/g, '');
-  return v.length >= 2 ? '*' + v + '*' : null;
+  let v = String(value).toLowerCase().trim()
+    .replace(/^[a-z][a-z0-9+.-]*:\/\//, '');
+  v = v.replace(/[|^*]/g, '');
+  // urlFilter is matched literally; whitespace/control chars are unsafe
+  if (v.length < 2 || v.length > 1024 || /\s/.test(v)) return null;
+  return '*' + v + '*';
+}
+
+// Build a DNR condition for a rule. Domain-looking values -> requestDomains;
+// anything else (keywords, domain+path like 'youtube.com/shorts', values that
+// fail domain validation) -> urlFilter substring. Returns null if unusable.
+function conditionFor(r, resourceTypes) {
+  const raw = String(r.value || '').toLowerCase().trim();
+  if (!raw || raw.length < 2) return null;
+  const hasPath = raw.includes('/');
+  if (!hasPath && raw.includes('.')) {
+    const d = toRequestDomain(raw);
+    if (d) return { requestDomains: [d], resourceTypes };
+  }
+  return keywordCondition(r, resourceTypes);
 }
 function regexFor(value) {
   const v = String(value).toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   return v.length >= 2 ? '(^|[^a-z0-9])' + v + '([^a-z0-9]|$)' : null;
 }
-function keywordCondition(r) {
+function keywordCondition(r, resourceTypes) {
+  resourceTypes = resourceTypes || ['main_frame'];
   if (r.matchWholeWord) {
     const re = regexFor(r.value);
-    return re ? { regexFilter: re, resourceTypes: ['main_frame'] } : null;
+    return re ? { regexFilter: re, resourceTypes } : null;
   }
   const uf = urlFilterFor(r.value);
-  return uf ? { urlFilter: uf, resourceTypes: ['main_frame'] } : null;
+  return uf ? { urlFilter: uf, resourceTypes } : null;
 }
 
 function buildDnrRules(payload, now) {
@@ -132,10 +164,7 @@ function buildDnrRules(payload, now) {
 
   // whitelist first (higher priority number wins in DNR)
   for (const r of details.filter(r => r.listType === 'white' && r.enabled !== false && scopeOk(r))) {
-    const isDomain = String(r.value).includes('.');
-    const cond = isDomain
-      ? { requestDomains: [String(r.value).toLowerCase()], resourceTypes: ['main_frame','sub_frame'] }
-      : keywordCondition(r);
+    const cond = conditionFor(r, ['main_frame','sub_frame']);
     if (cond) rules.push({ id: id++, priority: 2000, action: { type: 'allow' }, condition: cond });
   }
 
@@ -143,17 +172,13 @@ function buildDnrRules(payload, now) {
       .sort((a,b) => (a.priority ?? 100) - (b.priority ?? 100))) {
     // skip category-tagged rules whose toggle is off
     if (r.category && payload.toggles && payload.toggles[r.category] === false) continue;
-    // schedule-scoped categories: rule applies only while a schedule covering
-    // its category is active OR no schedule references it � simplified: apply always
-    // when the category toggle is on; schedules mainly gate category domains below.
-    const isDomain = String(r.value).includes('.');
-    const cond = isDomain
-      ? { requestDomains: [String(r.value).toLowerCase()], resourceTypes: ['main_frame','sub_frame'] }
-      : keywordCondition(r);
+    const cond = conditionFor(r, ['main_frame']);
     if (cond) rules.push({ id: id++, priority: 1000,
       action: { type: 'redirect', redirect: { extensionPath: '/blocked.html' } }, condition: cond });
   }
-  return rules.slice(0, 29000); // stay under DNR dynamic rule cap
+  // Chrome caps dynamic DNR rules (~5000); stay safely under so one oversized
+  // account degrades to "first N rules" instead of a total sync failure.
+  return rules.slice(0, 4900);
 }
 
 if (typeof module !== 'undefined') { module.exports = { evaluateUrl, buildDnrRules, inScheduleWindow, ruleMatchesTarget }; }
