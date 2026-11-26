@@ -4,8 +4,4 @@
 <body><div class="c"><div class="badge">🛡️</div><h1>Blocked by MindFort</h1>
 <p id="msg">This page is blocked by your MindFort rules.</p>
 <p><small id="det"></small></p></div>
-<script>
-const p = new URLSearchParams(location.search);
-document.getElementById('msg').textContent = p.get('msg') || 'This page is blocked by your MindFort rules.';
-document.getElementById('det').textContent = p.get('rule') ? ('Rule: ' + p.get('rule')) : '';
-</script></body></html>
+<script src="blocked.js"></script></body></html>
