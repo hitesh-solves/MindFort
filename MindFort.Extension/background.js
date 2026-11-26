@@ -59,9 +59,13 @@ async function sync() {
       const ex = await chrome.declarativeNetRequest.getDynamicRules();
       if(ex.length) await chrome.declarativeNetRequest.updateDynamicRules({removeRuleIds: ex.map(r=>r.id)});
     }
-    // keep last-known-good rules; record failure
+    // keep last-known-good rules; record failure with an actionable message
+    const msg = String(e && e.message || e);
+    const friendly = msg === 'unauthorized'
+      ? 'auth_expired: session token rejected (401) — re-pair in Extension settings'
+      : msg;
     const cur = (await chrome.storage.local.get(STATE_KEY))[STATE_KEY] || {};
-    await chrome.storage.local.set({ [STATE_KEY]: { ...cur, lastSyncOk: false, lastError: String(e && e.message || e), lastAttemptAt: Date.now() } });
+    await chrome.storage.local.set({ [STATE_KEY]: { ...cur, lastSyncOk: false, lastError: friendly, lastAttemptAt: Date.now() } });
   }
 }
 

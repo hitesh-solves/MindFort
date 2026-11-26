@@ -2,7 +2,12 @@ const el = document.getElementById('st');
 function render(s){
   if(!s || s.lastError === 'not_configured') { el.textContent = 'Not configured — open Extension settings.'; return; }
   if(s.lastSyncOk) el.textContent = `Protected · ${s.ruleCount} rules · synced ${new Date(s.lastSyncAt).toLocaleTimeString()}`;
-  else el.textContent = `Offline — cached rules (${s.ruleCount||0}) · last ok ${s.lastSyncAt?new Date(s.lastSyncAt).toLocaleString():'never'}\n${s.lastError||''}`;
+  else {
+    const err = (s.lastError||'').startsWith('auth_expired')
+      ? 'Session expired — open Extension settings and re-pair.'
+      : (s.lastError||'');
+    el.textContent = `Offline — cached rules (${s.ruleCount||0}) · last ok ${s.lastSyncAt?new Date(s.lastSyncAt).toLocaleString():'never'}\n${err}`;
+  }
 }
 chrome.runtime.sendMessage({type:'MF_STATUS'}, render);
 document.getElementById('sync').onclick = () => {
