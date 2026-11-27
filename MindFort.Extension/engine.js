@@ -148,18 +148,38 @@ function keywordCondition(r, resourceTypes) {
   return uf ? { urlFilter: uf, resourceTypes } : null;
 }
 
+// Category/schedule domain hints from the backend (adult, shorts, wachan,
+// tgsearch, media). Plain domains -> requestDomains; entries with a path
+// ('youtube.com/shorts') -> urlFilter substring. Mirrors backend
+// CATEGORY_DOMAINS handling.
+function categoryCondition(d, resourceTypes) {
+  const v = String(d).toLowerCase().trim();
+  if (!v || v.length < 2) return null;
+  if (!v.includes('/') && v.includes('.')) {
+    const dom = toRequestDomain(v);
+    if (dom) return { requestDomains: [dom], resourceTypes };
+  }
+  const uf = urlFilterFor(v);
+  return uf ? { urlFilter: uf, resourceTypes } : null;
+}
+
 function buildDnrRules(payload, now) {
   const rules = [];
-  const activeSchedules = (payload.schedules || []).filter(s => inScheduleWindow(s, now || new Date()));
+  const nowDate = now || new Date();
+  const activeSchedules = (payload.schedules || []).filter(s => inScheduleWindow(s, nowDate));
   const schedCategories = new Set();
-  activeSchedules.forEach(s => (s.categories || []).forEach(c => schedCategories.add(c)));
+  activeSchedules.forEach(s => (s.categories || []).forEach(c => schedCategories.add(String(c).trim())));
 
-  const details = (payload.ruleDetails || []).filter(r => r.value && String(r.value).trim().length >= 2);
+  const details = (payload.ruleDetails || []).filter(r =>
+    r.value && String(r.value).trim().length >= 2 &&
+    // native-app rules (itemType 'app') target installed applications, not
+    // URLs — a browser extension cannot enforce them; excluded on purpose.
+    (!r.itemType || r.itemType === 'site'));
   let id = 1;
   // never block the dashboard/backend itself
   SELF_HOSTS.forEach(h => rules.push({ id: id++, priority: 3000,
     action: { type: 'allow' },
-    condition: { requestDomains: [h], resourceTypes: ['main_frame','sub_frame'] } }));
+    condition: { urlFilter: '*://' + h + '*', resourceTypes: ['main_frame','sub_frame'] } }));
   const scopeOk = r => !r.deviceScope || ['all','browser'].includes(r.deviceScope);
 
   // whitelist first (higher priority number wins in DNR)
@@ -175,6 +195,29 @@ function buildDnrRules(payload, now) {
     const cond = conditionFor(r, ['main_frame']);
     if (cond) rules.push({ id: id++, priority: 1000,
       action: { type: 'redirect', redirect: { extensionPath: '/blocked.html' } }, condition: cond });
+  }
+
+  // Category protections: built-in domain hints enforced while the matching
+  // dashboard toggle is ON, plus categories named by currently-active schedules
+  // (schedules apply during their window regardless of the toggle, matching
+  // backend evaluateTarget semantics).
+  const toggles = payload.toggles || {};
+  const catDomains = payload.categoryDomains || {};
+  const enforcedCats = new Set();
+  for (const cat of Object.keys(catDomains)) {
+    if (toggles[cat] === true) enforcedCats.add(cat);
+  }
+  schedCategories.forEach(c => enforcedCats.add(c));
+  const seenCatConds = new Set();
+  for (const cat of enforcedCats) {
+    for (const d of (catDomains[cat] || [])) {
+      const key = String(d).toLowerCase();
+      if (seenCatConds.has(key)) continue;
+      seenCatConds.add(key);
+      const cond = categoryCondition(d, ['main_frame']);
+      if (cond) rules.push({ id: id++, priority: 800,
+        action: { type: 'redirect', redirect: { extensionPath: '/blocked.html' } }, condition: cond });
+    }
   }
   // Chrome caps dynamic DNR rules (~5000); stay safely under so one oversized
   // account degrades to "first N rules" instead of a total sync failure.

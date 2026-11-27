@@ -32,6 +32,17 @@ function urlBlocked(payload, url) {
       if (whole ? re.test(u) : u.includes(v)) return true;
     }
   }
+  // category protections (adult/shorts/wachan/tgsearch/media) enforced while
+  // the dashboard toggle is on — same hints the backend exports.
+  const toggles = payload.toggles || {};
+  for (const [cat, domains] of Object.entries(payload.categoryDomains || {})) {
+    if (toggles[cat] !== true) continue;
+    for (const d of domains) {
+      const dd = String(d).toLowerCase();
+      if (dd.includes('/')) { if (u.includes(dd)) return true; }
+      else if (domainMatch(dd, host)) return true;
+    }
+  }
   return false;
 }
 
