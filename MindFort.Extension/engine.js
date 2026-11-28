@@ -175,11 +175,10 @@ function buildDnrRules(payload, now) {
   const schedCategories = new Set();
   activeSchedules.forEach(s => (s.categories || []).forEach(c => schedCategories.add(String(c).trim())));
 
-  const details = (payload.ruleDetails || []).filter(r =>
-    r.value && String(r.value).trim().length >= 2 &&
-    // native-app rules (itemType 'app') target installed applications, not
-    // URLs — a browser extension cannot enforce them; excluded on purpose.
-    (!r.itemType || r.itemType === 'site'));
+  // All rule itemTypes are enforced as URL matchers in the browser: 'site'
+  // rules match domains/keywords, 'app' rules match URLs containing the app
+  // name (best-effort browser equivalent of native-app blocking).
+  const details = (payload.ruleDetails || []).filter(r => r.value && String(r.value).trim().length >= 2);
   let id = 1;
   // never block the dashboard/backend itself
   SELF_HOSTS.forEach(h => rules.push({ id: id++, priority: 3000,
