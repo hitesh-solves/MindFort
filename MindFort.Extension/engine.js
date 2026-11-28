@@ -148,6 +148,11 @@ function keywordCondition(r, resourceTypes) {
   return uf ? { urlFilter: uf, resourceTypes } : null;
 }
 
+// Explicit keyword aliases: short keywords that users intend as site aliases
+// (e.g. 'yt' does not substring-match 'youtube.com'). Each alias adds domain
+// rules alongside the normal substring rule — substring matching unchanged.
+const KEYWORD_ALIASES = { 'yt': ['youtube.com', 'youtu.be'] };
+
 // Category/schedule domain hints from the backend (adult, shorts, wachan,
 // tgsearch, media). Plain domains -> requestDomains; entries with a path
 // ('youtube.com/shorts') -> urlFilter substring. Mirrors backend
@@ -195,6 +200,15 @@ function buildDnrRules(payload, now) {
     const cond = conditionFor(r, ['main_frame']);
     if (cond) rules.push({ id: id++, priority: 1000,
       action: { type: 'redirect', redirect: { extensionPath: '/blocked.html' } }, condition: cond });
+    const aliasDomains = KEYWORD_ALIASES[String(r.value).toLowerCase().trim()];
+    if (aliasDomains) {
+      for (const ad of aliasDomains) {
+        const dom = toRequestDomain(ad);
+        if (dom) rules.push({ id: id++, priority: 1000,
+          action: { type: 'redirect', redirect: { extensionPath: '/blocked.html' } },
+          condition: { requestDomains: [dom], resourceTypes: ['main_frame'] } });
+      }
+    }
   }
 
   // Category protections: built-in domain hints enforced while the matching
@@ -224,4 +238,67 @@ function buildDnrRules(payload, now) {
   return rules.slice(0, 4900);
 }
 
-if (typeof module !== 'undefined') { module.exports = { evaluateUrl, buildDnrRules, inScheduleWindow, ruleMatchesTarget }; }
+/* Diagnostics: evaluate INSTALLED DNR rules against a URL.
+   Mirrors Chrome matching closely enough to identify the winning rule:
+   urlFilter (* = wildcard, | = anchor, ^ = separator), regexFilter (RE2-ish),
+   requestDomains (domain + subdomains). Highest priority wins; ties -> allow. */
+function urlFilterMatch(pattern, url) {
+  // translate urlFilter to regex: * -> .*, |x anchors, ^ -> separator class
+  let p = String(pattern).toLowerCase();
+  let anchoredStart = p.startsWith('|');
+  let anchoredEnd = p.endsWith('|');
+  p = p.replace(/^\|/, '').replace(/\|$/, '');
+  const esc = p.replace(/[.+?${}()\[\]\\]/g, '\\$&').replace(/\*/g, '.*').replace(/\^/g, '[^a-z0-9]');
+  let re = esc;
+  if (anchoredStart) re = '^' + re; else re = '.*' + re;
+  if (anchoredEnd) re = re + '$'; else re = re + '.*';
+  try { return new RegExp(re).test(url.toLowerCase()); } catch (e) { return false; }
+}
+
+function dnrRuleMatches(rule, url) {
+  const c = rule.condition || {};
+  const u = url.toLowerCase();
+  let host = '';
+  try { host = new URL(url).hostname.toLowerCase(); } catch (e) { return false; }
+  // excludedRequestDomains / excludedInitiatorDomains support
+  const excl = c.excludedRequestDomains || [];
+  if (excl.some(d => host === d || host.endsWith('.' + d))) return false;
+  let condMatch = false;
+  if (c.requestDomains && c.requestDomains.length) {
+    condMatch = c.requestDomains.some(d => host === d || host.endsWith('.' + d));
+  } else if (c.urlFilter) {
+    condMatch = urlFilterMatch(c.urlFilter, u);
+  } else if (c.regexFilter) {
+    try { condMatch = new RegExp(c.regexFilter).test(u); } catch (e) { condMatch = false; }
+  } else {
+    condMatch = true; // e.g. domainType-only rules
+  }
+  if (!condMatch) return false;
+  const rt = c.resourceTypes || [];
+  if (rt.length && !rt.includes('main_frame')) {
+    // our block rules are main_frame; allow rules may include sub_frame —
+    // for top-level navigation diagnostics treat main_frame as required
+    if (!rt.includes('main_frame')) return false;
+  }
+  return true;
+}
+
+/* Given installed DNR rules and a URL, return matching rules sorted by
+   priority desc plus the winning action (allow beats block on ties). */
+function diagnoseUrl(rules, url) {
+  const matches = (rules || []).filter(r => dnrRuleMatches(r, url));
+  matches.sort((a, b) => (b.priority || 0) - (a.priority || 0) ||
+    ((a.action && a.action.type === 'allow') ? -1 : 1) - ((b.action && b.action.type === 'allow') ? -1 : 1));
+  const win = matches[0] || null;
+  return {
+    url,
+    matchCount: matches.length,
+    matches: matches.map(r => ({ id: r.id, priority: r.priority, action: r.action && r.action.type,
+      condition: r.condition })),
+    winner: win ? { id: win.id, priority: win.priority, action: win.action && win.action.type,
+      condition: win.condition } : null,
+    finalAction: win ? win.action.type : 'allow'
+  };
+}
+
+if (typeof module !== 'undefined') { module.exports = { evaluateUrl, buildDnrRules, inScheduleWindow, ruleMatchesTarget, diagnoseUrl, dnrRuleMatches, urlFilterMatch }; }

@@ -111,4 +111,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     chrome.storage.local.get(STATE_KEY).then(s => sendResponse(s[STATE_KEY] || {}));
     return true;
   }
+  if (msg && msg.type === 'MF_TEST_URL') {
+    (async () => {
+      const rules = await chrome.declarativeNetRequest.getDynamicRules();
+      sendResponse(diagnoseUrl(rules, String(msg.url || '')));
+    })().catch(e => sendResponse({ error: String(e) }));
+    return true;
+  }
 });
