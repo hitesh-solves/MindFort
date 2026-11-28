@@ -27,10 +27,14 @@ async function rebuildRules(payload, source) {
   const dnr = payload.dnrRules !== undefined ? payload.dnrRules : buildDnrRules(payload);
   const existing = await chrome.declarativeNetRequest.getDynamicRules();
   try {
-    await chrome.declarativeNetRequest.updateDynamicRules({
-      removeRuleIds: existing.map(r => r.id),
-      addRules: dnr
-    });
+    // Two separate calls: removing and re-adding overlapping rule IDs in a
+    // single updateDynamicRules is rejected by some Chrome versions.
+    if (existing.length) {
+      await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds: existing.map(r => r.id) });
+    }
+    if (dnr.length) {
+      await chrome.declarativeNetRequest.updateDynamicRules({ addRules: dnr });
+    }
   } catch (dnrErr) {
     // A rejected DNR batch means ZERO new rules installed and stale rules may
     // still be enforcing an old config. Fail open (clear everything) and
