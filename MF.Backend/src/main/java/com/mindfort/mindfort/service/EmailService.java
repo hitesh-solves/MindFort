@@ -2,6 +2,8 @@ package com.mindfort.mindfort.service;
 
 import jakarta.mail.MessagingException;
 import jakarta.mail.internet.MimeMessage;
+import jakarta.mail.internet.MimeBodyPart;
+import jakarta.mail.internet.MimeMultipart;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -40,6 +42,10 @@ public class EmailService {
                 : smtpDiagnosticService.current().lastDeliveryStatus();
     }
 
+    public String lastDeliveryErrorClass() {
+        return smtpDiagnosticService == null ? null : smtpDiagnosticService.current().lastDeliveryErrorClass();
+    }
+
     public boolean sendOtpEmail(String toEmail, String otp) {
         String text = "Your MindFort verification code is: " + otp + "\n\nThis code expires in "
                 + Math.max(1, otpExpiryMinutes) + " minutes.";
@@ -63,16 +69,22 @@ public class EmailService {
     }
 
     public boolean sendFriendInviteEmail(String inviteeEmail, String inviterEmail, String link) {
-        String text = inviterEmail + " invited you to connect as an accountability partner in MindFort.\n\n";
-        if (link != null && !link.isBlank()) {
-            text += "Open this link to review and accept or decline the invitation:\n" + link + "\n\n"
-                    + "If you do not have a MindFort account yet, you can create one first — "
-                    + "the invitation will be waiting for you. The link expires in 7 days.";
-        } else {
-            text += "Open your MindFort dashboard to accept or decline the invitation.";
-        }
+        String accept = link + "&decision=accept";
+        String reject = link + "&decision=reject";
+        String text = inviterEmail + " invited you to become their Accountability Partner in MindFort.\n\n"
+                + "Choose one action. Opening a link only shows a confirmation page; it does not change the invitation.\n\n"
+                + "Accept: " + accept + "\nReject: " + reject + "\n\n"
+                + "These links expire in 7 days and can be used once.";
+        String html = "<div style='font-family:Arial,sans-serif;color:#28313b;max-width:560px;margin:auto'>"
+                + "<h2 style='color:#ef5b4e'>MindFort Accountability Partner request</h2>"
+                + "<p><strong>" + htmlEscape(inviterEmail) + "</strong> invited you to become their Accountability Partner.</p>"
+                + "<p>This connection helps them stay accountable while using MindFort.</p>"
+                + "<p style='margin:28px 0'><a href='" + htmlEscape(accept) + "' style='background:#ef5b4e;color:#fff;padding:12px 22px;border-radius:7px;text-decoration:none;margin-right:10px'>Accept</a>"
+                + "<a href='" + htmlEscape(reject) + "' style='background:#f1f2f4;color:#303943;padding:12px 22px;border-radius:7px;text-decoration:none'>Reject</a></p>"
+                + "<p>Opening a button shows a confirmation page. Your choice is recorded only when you confirm there. "
+                + "Links expire in 7 days and work once.</p></div>";
         return sendMime("friend invitation email", inviteeEmail,
-                "MindFort friend invitation from " + inviterEmail, text);
+                "MindFort Accountability Partner request from " + inviterEmail, text, html);
     }
 
     public boolean sendInviteDecisionEmail(String inviterEmail, String inviteeEmail, boolean accepted) {
@@ -93,33 +105,54 @@ public class EmailService {
     }
 
     private boolean sendMime(String purpose, String toEmail, String subject, String text) {
+        return sendMime(purpose, toEmail, subject, text, null);
+    }
+
+    private boolean sendMime(String purpose, String toEmail, String subject, String text, String html) {
         if (!isSmtpConfigured() || mailSender == null) {
             smtpDiagnosticService.recordDelivery(SmtpStatus.NOT_CONFIGURED);
             log.info("[MindFort Mail] {} was not sent because SMTP is not configured.", purpose);
             return false;
         }
         try {
-            MimeMessage message = buildMessage(toEmail, subject, text);
+            MimeMessage message = buildMessage(toEmail, subject, text, html);
             mailSender.send(message);
             smtpDiagnosticService.recordDelivery(SmtpStatus.READY);
             return true;
         } catch (Exception ex) {
             SmtpStatus status = SmtpFailureClassifier.classify(ex);
-            smtpDiagnosticService.recordDelivery(status);
+            smtpDiagnosticService.recordDelivery(status, ex);
             // Raw exception text can contain sender details or server responses; never log it.
             log.warn("[MindFort Mail] {} delivery failed: {}", purpose, status);
             return false;
         }
     }
 
-    private MimeMessage buildMessage(String toEmail, String subject, String text)
+    private MimeMessage buildMessage(String toEmail, String subject, String text, String html)
             throws MessagingException, UnsupportedEncodingException {
         MimeMessage message = mailSender.createMimeMessage();
         MimeMessageHelper helper = new MimeMessageHelper(message, false, StandardCharsets.UTF_8.name());
         helper.setFrom(smtpConfiguration.getFrom(), smtpConfiguration.getFromName());
         helper.setTo(toEmail);
         helper.setSubject(subject);
-        helper.setText(text);
+        if (html == null) {
+            helper.setText(text);
+        } else {
+            MimeMultipart alternatives = new MimeMultipart("alternative");
+            MimeBodyPart plainPart = new MimeBodyPart();
+            plainPart.setText(text, StandardCharsets.UTF_8.name());
+            MimeBodyPart htmlPart = new MimeBodyPart();
+            htmlPart.setText(html, StandardCharsets.UTF_8.name(), "html");
+            alternatives.addBodyPart(plainPart);
+            alternatives.addBodyPart(htmlPart);
+            message.setContent(alternatives);
+            message.saveChanges();
+        }
         return message;
+    }
+
+    private static String htmlEscape(String value) {
+        return value == null ? "" : value.replace("&", "&amp;").replace("<", "&lt;")
+                .replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;");
     }
 }

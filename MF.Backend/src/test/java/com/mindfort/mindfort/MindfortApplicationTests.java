@@ -2,12 +2,17 @@ package com.mindfort.mindfort;
 
 import com.mindfort.mindfort.entity.AppUser;
 import com.mindfort.mindfort.entity.EmailOtp;
+import com.mindfort.mindfort.entity.EmailInvitation;
 import com.mindfort.mindfort.entity.PasswordResetToken;
 import com.mindfort.mindfort.entity.UserSession;
+import com.mindfort.mindfort.entity.UserPreferences;
 import com.mindfort.mindfort.repository.AppUserRepository;
 import com.mindfort.mindfort.repository.EmailOtpRepository;
+import com.mindfort.mindfort.repository.EmailInvitationRepository;
+import com.mindfort.mindfort.repository.FriendInvitationRepository;
 import com.mindfort.mindfort.repository.PasswordResetTokenRepository;
 import com.mindfort.mindfort.repository.UserSessionRepository;
+import com.mindfort.mindfort.repository.UserPreferencesRepository;
 import com.mindfort.mindfort.service.ApiException;
 import com.mindfort.mindfort.service.EmailService;
 import com.mindfort.mindfort.service.MindfortService;
@@ -17,9 +22,14 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.security.test.web.servlet.setup.SecurityMockMvcConfigurers;
+import org.springframework.web.context.WebApplicationContext;
 import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 
@@ -35,6 +45,9 @@ import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doReturn;
 import static org.mockito.Mockito.reset;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
 
 @SpringBootTest
 class MindfortApplicationTests {
@@ -49,10 +62,19 @@ class MindfortApplicationTests {
 	private EmailOtpRepository otpRepository;
 
 	@Autowired
+	private EmailInvitationRepository emailInvitationRepository;
+
+	@Autowired
+	private FriendInvitationRepository friendInvitationRepository;
+
+	@Autowired
 	private PasswordResetTokenRepository resetRepository;
 
 	@Autowired
 	private UserSessionRepository sessionRepository;
+
+	@Autowired
+	private UserPreferencesRepository preferencesRepository;
 
 	@Autowired
 	private SessionCleanupService cleanupService;
@@ -66,13 +88,24 @@ class MindfortApplicationTests {
 	@MockitoSpyBean
 	private EmailService emailService;
 
+	@Autowired
+	private WebApplicationContext webApplicationContext;
+
+	private MockMvc mockMvc;
+
 	@BeforeEach
 	void resetMailSpy() {
 		reset(emailService);
+		mockMvc = MockMvcBuilders.webAppContextSetup(webApplicationContext)
+				.apply(SecurityMockMvcConfigurers.springSecurity()).build();
 	}
 
 	private AppUser createVerifiedUser(String prefix) {
 		String email = prefix + "-" + System.nanoTime() + "@example.com";
+		return createVerifiedUserAt(email);
+	}
+
+	private AppUser createVerifiedUserAt(String email) {
 		AtomicReference<String> otp = new AtomicReference<>();
 		doAnswer(invocation -> {
 			otp.set(invocation.getArgument(1));
@@ -556,5 +589,141 @@ class MindfortApplicationTests {
 		assertEquals(HttpStatus.TOO_MANY_REQUESTS, cooldown.getStatus());
 		assertTrue(cooldown.getMessage().contains("wait"));
 		service.deleteAccount(user);
+	}
+
+	@Test
+	void emailInvitationActionsAreScannerSafeSingleUseAndDoNotRequireAnAccount() {
+		AppUser sender = createVerifiedUser("email-partner-sender");
+		AtomicReference<String> actionLink = new AtomicReference<>();
+		doAnswer(invocation -> { actionLink.set(invocation.getArgument(2)); return true; })
+				.when(emailService).sendFriendInviteEmail(anyString(), anyString(), anyString());
+
+		String acceptEmail = "email-partner-accept-" + System.nanoTime() + "@gmail.com";
+		service.inviteFriend(sender, acceptEmail);
+		EmailInvitation pending = emailInvitationRepository
+				.findByInviterIdOrderByCreatedAtDesc(sender.getId()).get(0);
+		assertEquals(EmailInvitation.Status.PENDING, pending.getStatus());
+		assertEquals(1, ((List<?>) service.listEmailInvites(sender).get("sent")).size());
+		String acceptToken = actionLink.get().substring(actionLink.get().lastIndexOf('=') + 1);
+
+		// Email scanner GET preview is read-only; the token is not consumed until POST confirmation.
+		assertEquals("pending", service.emailInviteInfo(acceptToken).get("status"));
+		assertEquals(EmailInvitation.Status.PENDING,
+				emailInvitationRepository.findById(pending.getId()).orElseThrow().getStatus());
+		service.respondEmailInvitePublic(acceptToken, true);
+		assertEquals(EmailInvitation.Status.ACCEPTED,
+				emailInvitationRepository.findById(pending.getId()).orElseThrow().getStatus());
+		assertEquals(acceptEmail, service.getSettings(sender).get("partnerEmail"));
+		assertEquals("accepted", ((Map<?, ?>) ((List<?>) service.listEmailInvites(sender).get("sent")).get(0)).get("status"));
+		assertEquals(HttpStatus.GONE, assertThrows(ApiException.class,
+				() -> service.respondEmailInvitePublic(acceptToken, false)).getStatus());
+
+		String rejectEmail = "email-partner-reject-" + System.nanoTime() + "@gmail.com";
+		service.inviteFriend(sender, rejectEmail);
+		EmailInvitation rejectInvite = emailInvitationRepository
+				.findByInviterIdOrderByCreatedAtDesc(sender.getId()).get(0);
+		String rejectToken = actionLink.get().substring(actionLink.get().lastIndexOf('=') + 1);
+		service.respondEmailInvitePublic(rejectToken, false);
+		assertEquals(EmailInvitation.Status.REJECTED,
+				emailInvitationRepository.findById(rejectInvite.getId()).orElseThrow().getStatus());
+		assertEquals("rejected", ((Map<?, ?>) ((List<?>) service.listEmailInvites(sender).get("sent")).get(0)).get("status"));
+		assertEquals(HttpStatus.GONE, assertThrows(ApiException.class,
+				() -> service.respondEmailInvitePublic(rejectToken, true)).getStatus());
+
+		service.deleteAccount(sender);
+	}
+
+	@Test
+	void accountabilityEmailActionsWorkThroughAnonymousConfirmationEndpoints() throws Exception {
+		AppUser sender = createVerifiedUser("email-endpoint-sender");
+		String bearer = (String) service.login(sender.getEmail(), "SecurePass123!").get("token");
+		AtomicReference<String> actionLink = new AtomicReference<>();
+		doAnswer(invocation -> { actionLink.set(invocation.getArgument(2)); return true; })
+				.when(emailService).sendFriendInviteEmail(anyString(), anyString(), anyString());
+
+		String acceptEmail = "anonymous-accept-" + System.nanoTime() + "@gmail.com";
+		mockMvc.perform(post("/api/accountability/friends/invite")
+					.header("Authorization", "Bearer " + bearer)
+					.contentType(MediaType.APPLICATION_JSON)
+					.content("{\"email\":\"" + acceptEmail + "\"}"))
+				.andExpect(status().isOk());
+		assertTrue(userRepository.findByEmail(acceptEmail).isEmpty());
+		EmailInvitation accepted = emailInvitationRepository
+				.findByInviterIdOrderByCreatedAtDesc(sender.getId()).get(0);
+		String acceptToken = invitationToken(actionLink.get());
+		mockMvc.perform(get("/api/accountability/invite/action")
+					.param("token", acceptToken).param("decision", "accept"))
+				.andExpect(status().isOk())
+				.andExpect(result -> assertTrue(result.getResponse().getContentAsString()
+						.contains("Opening the email link alone does not change")));
+		assertEquals(EmailInvitation.Status.PENDING,
+				emailInvitationRepository.findById(accepted.getId()).orElseThrow().getStatus());
+		mockMvc.perform(post("/api/accountability/invite/action")
+					.contentType(MediaType.APPLICATION_FORM_URLENCODED)
+					.param("token", acceptToken).param("decision", "accept"))
+				.andExpect(status().isOk());
+		assertEquals(EmailInvitation.Status.ACCEPTED,
+				emailInvitationRepository.findById(accepted.getId()).orElseThrow().getStatus());
+
+		String rejectEmail = "anonymous-reject-" + System.nanoTime() + "@gmail.com";
+		mockMvc.perform(post("/api/accountability/friends/invite")
+					.header("Authorization", "Bearer " + bearer)
+					.contentType(MediaType.APPLICATION_JSON)
+					.content("{\"email\":\"" + rejectEmail + "\"}"))
+				.andExpect(status().isOk());
+		EmailInvitation rejected = emailInvitationRepository
+				.findByInviterIdOrderByCreatedAtDesc(sender.getId()).get(0);
+		String rejectToken = invitationToken(actionLink.get());
+		mockMvc.perform(post("/api/accountability/invite/action")
+					.contentType(MediaType.APPLICATION_FORM_URLENCODED)
+					.param("token", rejectToken).param("decision", "reject"))
+				.andExpect(status().isOk());
+		assertEquals(EmailInvitation.Status.REJECTED,
+				emailInvitationRepository.findById(rejected.getId()).orElseThrow().getStatus());
+		service.deleteAccount(sender);
+	}
+
+	@Test
+	void myselfChallengeAndTimeDelayAreEnforcedByBackendWhenDisablingToggles() {
+		AppUser user = createVerifiedUser("accountability-modes");
+		service.saveUserData(user, Map.of("partnerMode", "myself", "toggles", Map.of("adult", true)));
+		assertEquals(HttpStatus.FORBIDDEN, assertThrows(ApiException.class,
+				() -> service.saveUserData(user, Map.of("toggles", Map.of("adult", false)))).getStatus());
+		Map<String, Object> challenge = service.startMyselfChallenge(user, "adult");
+		assertTrue(((Number) challenge.get("expiresAt")).longValue() > System.currentTimeMillis());
+		assertEquals(HttpStatus.BAD_REQUEST, assertThrows(ApiException.class,
+				() -> service.verifyMyselfChallenge(user, "adult", "wrong" )).getStatus());
+		challenge = service.startMyselfChallenge(user, "adult");
+		service.verifyMyselfChallenge(user, "adult", String.valueOf(challenge.get("challenge")));
+		service.saveUserData(user, Map.of("toggles", Map.of("adult", false)));
+
+		service.saveUserData(user, Map.of("partnerMode", "timedelay", "toggles", Map.of("adult", true)));
+		service.startDelay(user, "adult");
+		assertEquals(HttpStatus.BAD_REQUEST, assertThrows(ApiException.class,
+				() -> service.cancelDelay(user, "adult")).getStatus());
+		UserPreferences prefs = preferencesRepository.findById(user.getId()).orElseThrow();
+		prefs.setPendingDelayJson("{\"adult\":" + (System.currentTimeMillis() - 1000) + "}");
+		preferencesRepository.save(prefs);
+		service.cancelDelay(user, "adult");
+		service.saveUserData(user, Map.of("toggles", Map.of("adult", false)));
+		service.deleteAccount(user);
+	}
+
+	private static String invitationToken(String link) {
+		int start = link.indexOf("token=") + "token=".length();
+		int end = link.indexOf('&', start);
+		return link.substring(start, end < 0 ? link.length() : end);
+	}
+
+	@Test
+	void failedInvitationDeliveryDoesNotLeavePendingRowOrPartnerCache() {
+		AppUser sender = createVerifiedUser("email-partner-failed-send");
+		doReturn(false).when(emailService).sendFriendInviteEmail(anyString(), anyString(), anyString());
+		String recipient = "undelivered-" + System.nanoTime() + "@gmail.com";
+		ApiException failure = assertThrows(ApiException.class, () -> service.inviteFriend(sender, recipient));
+		assertEquals(HttpStatus.BAD_GATEWAY, failure.getStatus());
+		assertTrue(emailInvitationRepository.findByInviterIdOrderByCreatedAtDesc(sender.getId()).isEmpty());
+		assertEquals("", service.getSettings(sender).get("partnerEmail"));
+		service.deleteAccount(sender);
 	}
 }

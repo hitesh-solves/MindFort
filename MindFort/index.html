@@ -19,27 +19,14 @@
     <h1 class="page-title">Blocking</h1>
 
     <div class="card partner" id="partnerCard">
-      <div class="row p-head">
-        <button type="button" class="p-toggle" id="partnerToggle" aria-expanded="false" aria-controls="partnerBody">
-          <svg class="ic ic-lg fill"><use href="#i-people"/></svg>
-          <span class="p-title">
-            <span class="label big">Accountability Partner</span>
-            <small class="p-summary muted-t" id="partnerSummary">Not set</small>
-          </span>
-          <svg class="ic p-chev" aria-hidden="true"><use href="#i-chev"/></svg>
-        </button>
-        <button type="button" class="info" id="partnerInfo" aria-label="About accountability partner"><svg class="ic"><use href="#i-info"/></svg></button>
+      <div class="partner-heading">
+        <svg class="ic ic-lg fill"><use href="#i-people"/></svg>
+        <span class="label big">Accountability Partner</span>
       </div>
-      <div class="p-body" id="partnerBody" inert>
-        <div class="p-body-in">
-          <div class="row p-status">
-            <span class="label muted-t" id="partnerName">Not set</span>
-            <button class="pill pill-outline" id="btnPartner" hidden>Turn off</button>
-          </div>
-          <div class="opts" id="partnerOptions" role="radiogroup" aria-label="Accountability partner type"></div>
-          <div id="friendsBox"></div>
-        </div>
-      </div>
+      <p class="partner-instructions" id="partnerInstructions">Choose how you want accountability enforced.</p>
+      <div class="opts partner-options" id="partnerOptions" role="radiogroup" aria-label="Accountability method"></div>
+      <button type="button" class="pill pill-outline" id="btnPartner" hidden>Turn off accountability</button>
+      <div id="friendsBox" aria-live="polite"></div>
     </div>
 
     <div id="sections"></div>

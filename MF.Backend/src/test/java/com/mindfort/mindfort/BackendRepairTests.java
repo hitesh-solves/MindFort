@@ -112,6 +112,20 @@ class BackendRepairTests {
     }
 
     @Test
+    void gmailGroupedAppPasswordIsNormalizedForReadinessAndActualDelivery() {
+        org.springframework.mail.javamail.JavaMailSenderImpl sender =
+                new org.springframework.mail.javamail.JavaMailSenderImpl();
+        SmtpConfiguration config = new SmtpConfiguration(sender);
+        ReflectionTestUtils.setField(config, "host", "smtp.gmail.com");
+        ReflectionTestUtils.setField(config, "password", "abcd efgh ijkl mnop");
+
+        ReflectionTestUtils.invokeMethod(config, "normalizeGmailAppPasswordForDelivery");
+
+        assertEquals("abcdefghijklmnop", ReflectionTestUtils.invokeMethod(config, "getPassword"));
+        assertEquals("abcdefghijklmnop", sender.getPassword());
+    }
+
+    @Test
     void smtpFailuresAreClassifiedPrecisely() {
         assertEquals(SmtpStatus.AUTH_FAILED,
                 SmtpFailureClassifier.classify(new AuthenticationFailedException("535 bad credentials")));

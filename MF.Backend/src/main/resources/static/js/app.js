@@ -23,9 +23,9 @@
       {k:'redir', t:'Redirect after closing (any URL)', edit:true, info:'Open this address after the blocked screen closes. Leave empty for none.'}]}
   ];
   const MODES = {
-    friend:    {t:'Friend',    d:'Needs email approval from a trusted person to turn features off.'},
-    myself:    {t:'Myself',    d:'Type random text within a time limit to turn features off.'},
-    timedelay: {t:'TimeDelay', d:'Wait 24 hours before a feature can be turned off.'}
+    friend: {t:'Friend', d:'A trusted person approves requests by email.'},
+    myself: {t:'Myself', d:'Type a random challenge within the time limit.'},
+    timedelay: {t:'TimeDelay', d:'Wait 24 hours before turning protection off.'}
   };
   const DEFAULTS = {
     toggles:{}, lists:{block:{apps:[],sites:[]}, white:{apps:[],sites:[]}},
@@ -178,14 +178,20 @@
   }
   async function gate(label, key){
     switch(state.partnerMode){
-      case 'myself':    return gateMyself(label);
+      case 'myself':    return gateMyself(label, key);
       case 'timedelay': return gateDelay(label, key);
       case 'friend':    return gateFriend(label, key);
       default: return true;
     }
   }
-  async function gateMyself(label){
-    const text = rnd(18); let left = MYSELF_LIMIT;
+  async function gateMyself(label, featureKey){
+    const useApi=isApiAuthed(), key=featureKey || 'partner';
+    let text=rnd(18);
+    if(useApi){
+      try{ const challenge=await MFAuth.request('/accountability/myself/challenge','POST',{featureKey:key}); text=challenge.challenge; }
+      catch(e){toast(e.message||'Could not start the Myself challenge.');return false;}
+    }
+    let left = MYSELF_LIMIT;
     const body = () => `Type the text below exactly within ${left} seconds to turn off “${label}”.\n\n${text}`;
     const p = ask({title:'Type to confirm', body:body(), input:'Type the text here', ok:'Confirm'});
     $('dlgInput').onpaste = e => e.preventDefault();
@@ -197,7 +203,13 @@
     clearInterval(timer); $('dlgInput').onpaste = null;
     if(v === '__timeout__'){ toast('Time ran out. Nothing was changed.'); return false; }
     if(v === null){ return false; }
-    if(v === text) return true;
+      if(v === text){
+        if(useApi){
+          try{ await MFAuth.request('/accountability/myself/verify','POST',{featureKey:key,response:v}); return true; }
+          catch(e){toast(e.message||'The challenge could not be verified.');return false;}
+        }
+        return true;
+      }
     toast('The text did not match. Nothing was changed.'); return false;
   }
   async function gateDelay(label, key){
@@ -238,20 +250,6 @@
     const useApi = isApiAuthed();
     const featureKey = key || 'partner';
     if(!useApi) return true; // local mode: no enforcement anyway
-    // Ensure a trusted friend is connected; offer to invite if none.
-    try{
-      const fr = await MFAuth.request('/accountability/friends', 'GET');
-      if(!(fr.friends||[]).length){
-        const inv = await ask({title:'Connect a trusted friend', ok:'Send invite', cancelText:'Cancel',
-          body:'Friend approval requires a connected trusted friend.\n\nEnter their MindFort account email to send an invitation. They must accept it before approvals work.'});
-        if(typeof inv !== 'string') return false;
-        try{ await MFAuth.request('/accountability/friends/invite','POST',{email:inv.trim()}); }
-        catch(e){ toast(e.message); return false; }
-        toast('Invitation sent — ask your friend to accept it in their dashboard.');
-        return false;
-      }
-    }catch(e){ toast(e.message||'Could not check friends.'); return false; }
-
     // Check status of any existing request for this feature.
     try{
       const st = await MFAuth.request('/accountability/friend/status','POST',{featureKey});
@@ -261,7 +259,7 @@
       }
       if(st.status === 'pending'){
         const r = await ask({title:'Waiting for friend approval', ok:'Cancel request', cancelText:'Keep waiting',
-          body:'Your trusted friend has not responded yet. The approval link in their email expires in 24 hours.'});
+          body:'Your trusted friend has not responded yet. The approval code expires in 24 hours.'});
         if(r){
           try{ await MFAuth.request('/accountability/friend/request','POST',{featureLabel:label,featureKey}); }catch(_e){}
           toast('Request cancelled');
@@ -274,7 +272,7 @@
       }
     }catch(e){ toast(e.message); return false; }
 
-    // No request yet: create one — the friend gets a secure emailed link.
+    // No request yet: create one — the trusted person receives an email approval code.
     try{
       const res = await MFAuth.request('/accountability/friend/request','POST',{featureLabel:label,featureKey});
       state.pending.friend = { label, at: Date.now() };
@@ -284,73 +282,85 @@
     return false;
   }
 
-  /* ---------- Accountability friends (real invitation workflow) ---------- */
-  let friendsData = null;
+  /* ---------- Accountability partner request ---------- */
+  let friendsData = null, partnerPollTimer = null, loadingFriends = false;
   async function loadFriends(){
-    const box = $('friendsBox'); if(!box) return;
-    if(!(isApiAuthed() && state.partnerMode === 'friend')){ box.innerHTML=''; friendsData=null; return; }
+    const box = $('friendsBox'); if(!box || loadingFriends) return;
+    if(!isApiAuthed()){ friendsData = null; renderFriends(); return; }
+    loadingFriends = true;
     try{
-      friendsData = await MFAuth.request('/accountability/friends', 'GET');
-      try{ friendsData.emailInvites = await MFAuth.request('/accountability/invites', 'GET'); }
-      catch(e2){ friendsData.emailInvites = {sent:[],received:[]}; }
-    }
-    catch(e){ box.innerHTML = '<div class="row"><small class="muted-t">Could not load friends: '+(e.message||'')+'</small></div>'; return; }
-    renderFriends();
+      const remote = await MFAuth.request('/user/data', 'GET');
+      state = applyState(remote);
+      try{ localStorage.setItem(KEY, JSON.stringify(state)); }catch(e){}
+      const results = await Promise.all([
+        MFAuth.request('/accountability/friends', 'GET'),
+        MFAuth.request('/accountability/invites', 'GET')
+      ]);
+      friendsData = {friends:results[0], emailInvites:results[1]};
+      renderFriends();
+    }catch(e){
+      box.textContent = 'Could not load Accountability Partner status (' + (e.status || 'network') + '): ' + (e.message || 'request failed');
+      if(partnerPollTimer){ clearInterval(partnerPollTimer); partnerPollTimer = null; }
+    }finally{ loadingFriends = false; }
   }
-  function friendRow(html){ const d=document.createElement('div'); d.className='row frow'; d.innerHTML=html; return d; }
   function renderFriends(){
-    const box = $('friendsBox'); if(!box || !friendsData) return;
-    box.innerHTML='';
-    // One row per email, one status: pending (red) / accepted (green) / rejected.
-    const rows = new Map(); // emailLower -> {email, status, sub, actions:[{t,fn,cls}]}
-    const put = (email, status, sub, actions) => {
-      const k = String(email).toLowerCase();
-      const rank = {accepted:3, pending:2, rejected:1, invited:0};
-      const cur = rows.get(k);
-      if(cur && rank[cur.status] >= rank[status]) return;
-      rows.set(k, {email, status, sub, actions: actions || []});
-    };
-    const ei = friendsData.emailInvites || {sent:[],received:[]};
-    (friendsData.friends||[]).forEach(f=>put(f.email,'accepted','Accepted accountability partner.',[
-      {t:'Remove',fn:async()=>{if(!(await ask({title:'Remove partner',body:'Remove '+f.email+' as your accountability partner?',ok:'Remove'})))return;try{await MFAuth.request('/accountability/friends/'+f.id,'DELETE');toast('Removed');loadFriends();}catch(e){toast(e.message)}}}]));
-    (ei.sent||[]).forEach(f=>{
-      const st = f.status === 'accepted' ? 'accepted' : f.status === 'rejected' ? 'rejected' : 'pending';
-      const sub = st === 'pending' ? 'Invitation sent — waiting for response.'
-        : st === 'accepted' ? 'Accepted.' : 'Declined — you can invite again.';
-      const actions = st === 'pending' ? [{t:'Cancel',fn:async()=>{try{await MFAuth.request('/accountability/invites/'+f.id,'DELETE');loadFriends();}catch(e){toast(e.message)}}}] : [];
-      put(f.email, st, sub, actions);
-    });
-    (friendsData.sent||[]).forEach(f=>put(f.toEmail,'pending','Invitation sent — waiting for response.',[
-      {t:'Cancel',fn:async()=>{try{await MFAuth.request('/accountability/friends/'+f.id,'DELETE');loadFriends();}catch(e){toast(e.message)}}}]));
-    // received invitations get Accept/Decline actions
-    const receivedAll = [
-      ...(ei.received||[]).map(f=>({email:f.fromEmail,id:f.id,kind:'email'})),
-      ...(friendsData.received||[]).map(f=>({email:f.fromEmail,id:f.id,kind:'friend'}))
-    ];
-    receivedAll.forEach(f=>{
-      const k = String(f.email).toLowerCase();
-      const cur = rows.get(k);
-      if(cur && cur.status !== 'rejected') return; // don't override active states
-      const respond = f.kind === 'email'
-        ? (acc)=>MFAuth.request('/accountability/invites/'+f.id+'/respond','POST',{accept:acc})
-        : (acc)=>MFAuth.request('/accountability/friends/'+f.id+(acc?'/accept':'/reject'),'POST',{});
-      put(f.email,'pending','Invitation from '+f.email+' — accept or decline.',[
-        {t:'Accept',fn:async()=>{try{await respond(true);toast('Connected with '+f.email);loadFriends();}catch(e){toast(e.message)}}},
-        {t:'Decline',fn:async()=>{try{await respond(false);loadFriends();}catch(e){toast(e.message)}}}]);
-    });
-    const statusLabel = {pending:'Pending', accepted:'Accepted', rejected:'Rejected'};
-    const statusCls = {pending:'', accepted:'', rejected:''};
-    rows.forEach(r=>{
-      const row = friendRow(`<div class="label"><span><span class="name">${r.email}</span><small>${r.sub}</small></span><span class="pill ${r.status==='accepted'?'pill-ok':r.status==='pending'?'pill-warn':'pill-outline'}">${statusLabel[r.status]}</span></div>`);
-      r.actions.forEach(b=>{const x=document.createElement('button');x.className='pill pill-outline';x.textContent=b.t;x.onclick=b.fn;row.append(x);});
-      box.append(row);
-    });
-    const r=friendRow('<div class="label"><span><span class="name">Invite a friend</span><small>Any valid email address — no account needed</small></span></div>');
-    const b=document.createElement('button');b.className='pill pill-outline';b.textContent='Invite';
-    b.onclick=async()=>{const v=await ask({title:'Invite friend',body:'Enter any valid email address — they can join even without a MindFort account.',input:'friend@example.com',ok:'Send invite'});if(typeof v!=='string')return;try{const res=await MFAuth.request('/accountability/friends/invite','POST',{email:v.trim()});toast(res.message||'Invitation sent');loadFriends();}catch(e){toast(e.message)}};
-    r.append(b);box.append(r);
+    const box = $('friendsBox'); if(!box) return;
+    box.innerHTML = '';
+    if(state.partnerMode!=='friend') return;
+    if(!isApiAuthed()){
+      const note=document.createElement('p'); note.className='partner-note';
+      note.textContent='Log in to send an Accountability Partner request.'; box.append(note); return;
+    }
+    const statuses=[];
+    const add=(email,status)=>{if(email&&status)statuses.push({email:String(email).trim(),status:String(status).toLowerCase()});};
+    const data=friendsData||{}, ei=data.emailInvites||{sent:[],received:[]};
+    (ei.sent||[]).forEach(x=>add(x.email,x.status));
+    (ei.received||[]).forEach(x=>add(x.fromEmail,x.status||'pending'));
+    (data.friends||[]).forEach(x=>add(x.email,'accepted'));
+    (data.sent||[]).forEach(x=>add(x.toEmail,'pending'));
+    (data.received||[]).forEach(x=>add(x.fromEmail,'pending'));
+    const preferred=String(state.partnerEmail||'').trim();
+    const match=preferred ? statuses.filter(x=>x.email.toLowerCase()===preferred.toLowerCase()) : statuses;
+    const rank={accepted:3,pending:2,rejected:1};
+    const current=match.sort((a,b)=>(rank[b.status]||0)-(rank[a.status]||0))[0]||null;
+    if(current){
+      state.partnerEmail=current.email;
+      const row=document.createElement('div'); row.className='partner-status-row';
+      const email=document.createElement('span'); email.className='partner-status-email'; email.textContent=current.email;
+      const pill=document.createElement('span');
+      pill.className='partner-state '+(current.status==='accepted'?'partner-state-accepted':current.status==='pending'?'partner-state-pending':'partner-state-rejected');
+      pill.textContent=current.status==='accepted'?'Accepted':current.status==='pending'?'Pending':'Rejected';
+      row.append(email,pill); box.append(row);
+    }
+    if(!current||current.status==='rejected'){
+      const form=document.createElement('form'); form.className='partner-request-form';
+      const label=document.createElement('label'); label.className='field'; label.append(document.createTextNode('Gmail address'));
+      const input=document.createElement('input'); input.type='email'; input.name='email'; input.autocomplete='email'; input.required=true;
+      input.placeholder='friend@gmail.com'; input.value=current&&current.status==='rejected'?'':(preferred||'');
+      label.append(input);
+      const button=document.createElement('button'); button.type='submit'; button.className='btn'; button.textContent='Send request';
+      form.append(label,button); box.append(form);
+      form.onsubmit=async event=>{
+        event.preventDefault();
+        const emailValue=input.value.trim().toLowerCase();
+        if(!EMAIL_RE.test(emailValue)){ toast('Enter a valid email address.'); input.focus(); return; }
+        const me=MFAuth.current();
+        if(me&&String(me.email).toLowerCase()===emailValue){toast('Choose someone other than yourself.');return;}
+        button.disabled=true; button.textContent='Sending…';
+        try{
+          await MFAuth.request('/accountability/friends/invite','POST',{email:emailValue});
+          state.partnerMode='friend'; state.partnerEmail=emailValue; save(true);
+          await loadFriends();
+        }catch(e){
+          toast(e.message||'The request could not be sent.');
+          await loadFriends();
+        }finally{ button.disabled=false; button.textContent='Send request'; }
+      };
+    }
+    if(current&&current.status==='pending'){
+      if(!partnerPollTimer) partnerPollTimer=setInterval(loadFriends,7000);
+    }else if(partnerPollTimer){ clearInterval(partnerPollTimer); partnerPollTimer=null; }
   }
-
   /* ---------- Blocking page ---------- */
   function subFor(r){
     if(r.k === 'msg') return state.screen.msg;
@@ -390,64 +400,33 @@
     renderBlocking(); toast('Saved');
   }
 
-  function setPartnerOpen(open){
-    const card = $('partnerCard'), btn = $('partnerToggle'), body = $('partnerBody');
-    card.classList.toggle('is-open', !!open);
-    btn.setAttribute('aria-expanded', open ? 'true' : 'false');
-    body.inert = !open;
-  }
-
   function renderPartner(){
-    const m = state.partnerMode;
-    const statusText = !m ? 'Not set' : `${MODES[m].t} is active` + (m === 'friend' ? ' · ' + state.partnerEmail : '');
-    $('partnerSummary').textContent = statusText;
-    $('partnerName').textContent = statusText;
-    $('btnPartner').hidden = !m;
-    const host = $('partnerOptions'); host.innerHTML = '';
-    loadFriends();
-    Object.keys(MODES).forEach(k => {
-      const b = document.createElement('button'); b.type = 'button'; b.className = 'opt' + (m === k ? ' on' : '');
-      b.setAttribute('role','radio'); b.setAttribute('aria-checked', m === k);
-      const dot = document.createElement('span'); dot.className = 'dot';
-      const txt = document.createElement('span'); txt.className = 'opt-t';
-      const t = document.createElement('strong'); t.textContent = MODES[k].t;
-      const d = document.createElement('small'); d.textContent = MODES[k].d;
-      txt.append(t, d); b.append(dot, txt);
-      b.onclick = () => chooseMode(k);
-      host.append(b);
+    const host=$('partnerOptions'); if(!host) return;
+    host.innerHTML='';
+    const mode=state.partnerMode || '';
+    Object.entries(MODES).forEach(([key, value])=>{
+      const b=document.createElement('button'); b.type='button'; b.className='opt'+(mode===key?' on':'');
+      b.setAttribute('role','radio'); b.setAttribute('aria-checked', String(mode===key));
+      const dot=document.createElement('span'); dot.className='dot';
+      const txt=document.createElement('span'); txt.className='opt-t';
+      const title=document.createElement('strong'); title.textContent=value.t;
+      const desc=document.createElement('small'); desc.textContent=value.d;
+      txt.append(title,desc); b.append(dot,txt); b.onclick=()=>chooseMode(key); host.append(b);
     });
+    $('btnPartner').hidden=!mode;
+    $('partnerInstructions').textContent=mode==='friend'?'Enter your trusted person’s email address.':mode==='myself'?MODES.myself.d:mode==='timedelay'?MODES.timedelay.d:'Choose how you want accountability enforced.';
+    loadFriends();
   }
   const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
   async function chooseMode(mode){
-    if(state.partnerMode === mode) return;
-    if(mode === 'friend' && !requireAuth({
-      view: 'blocking',
-      message: 'Log in to set up a Friend accountability partner.',
-      action: () => chooseMode('friend')
-    })) return;
-    let email = '';
-    if(mode === 'friend'){            // collect + validate first so a typo never wastes an approval
-      const v = await ask({title:'Friend', body:'Enter the email address of the trusted person who will approve requests. Any valid email works — they can join even without a MindFort account.', input:'friend@example.com', value:state.partnerEmail, ok:'Save'});
-      if(typeof v !== 'string') return;
-      email = v.trim().toLowerCase();
-      if(!EMAIL_RE.test(email)){ toast('Enter a valid email address'); return; }
-      const me = window.MFAuth && MFAuth.current();
-      if(me && me.email === email){ toast('Choose someone other than yourself'); return; }
-    }
-    if(state.partnerMode && !(await gate('Accountability Partner settings', 'partner'))) return;
-    const prev = { mode: state.partnerMode, email: state.partnerEmail, pending: clone(state.pending) };
-    state.partnerMode = mode; state.partnerEmail = email; state.pending = {friend:null, delay:{}};
+    if(state.partnerMode===mode) return;
+    if(mode==='friend' && !requireAuth({view:'blocking',message:'Log in to use Friend accountability.',action:()=>chooseMode('friend')})) return;
+    const prev={mode:state.partnerMode,email:state.partnerEmail,pending:clone(state.pending)};
+    state.partnerMode=mode; state.partnerEmail=mode==='friend'?state.partnerEmail:'';
     if(isApiAuthed()){
-      const ok = await saveToServer();
-      if(!ok){
-        state.partnerMode = prev.mode; state.partnerEmail = prev.email; state.pending = prev.pending;
-        renderPartner(); renderBlocking();
-        return;
-      }
-    } else {
-      save(true);
-    }
-    renderPartner(); renderBlocking(); toast(MODES[mode].t + ' is now active');
+      if(!(await saveToServer())){state.partnerMode=prev.mode;state.partnerEmail=prev.email;state.pending=prev.pending;renderPartner();return;}
+    } else save(true);
+    renderPartner(); renderBlocking(); toast(MODES[mode].t+' is now active');
   }
 
   function renderBlocking(){
@@ -844,6 +823,11 @@
     if(/expired/i.test(m)) return 'That verification code has expired. Request a new one.';
     return m;
   }
+  function otpSendFailure(res, fallback){
+    const message=(res&&res.message)||fallback;
+    const safeClass=res&&/^[A-Za-z0-9_.$]{1,120}$/.test(res.emailFailureClass||'')?res.emailFailureClass:'';
+    return safeClass ? message+' (SMTP error type: '+safeClass+')' : message;
+  }
   async function resendOtp(){
     setMsg('otpErr'); setMsg('otpOk');
     const btn = $('otpResend'); btn.disabled = true;
@@ -852,7 +836,7 @@
       applyOtpPolicy(res && res.otpPolicy);
       const until = Number(res && res.cooldownUntil);
       otpCooldownUntil = until > Date.now() ? until : Date.now() + otpPolicy.resendCooldownSeconds * 1000;
-      if(res && res.sent === false) setMsg('otpErr', res.message || 'Verification email could not be sent.');
+      if(res && res.sent === false) setMsg('otpErr', otpSendFailure(res,'Verification email could not be sent.'));
       else setMsg('otpOk', res && res.message ? res.message : 'A new verification code was sent.');
     }catch(err){
       setMsg('otpErr', err.message);
@@ -886,7 +870,7 @@
       const res = await MFAuth.sendOtp();
       await showOtpPanel('account', res.sent === false ? '' : (res.message || 'Verification code sent.'),
         Object.assign({email}, res || {}));
-      if(res.sent === false) setMsg('otpErr', res.message || 'Verification email could not be sent.');
+      if(res.sent === false) setMsg('otpErr', otpSendFailure(res,'Verification email could not be sent.'));
     }catch(err){
       await showOtpPanel('account', '', {email});
       setMsg('otpErr', err.message);
@@ -1017,22 +1001,6 @@
   function init(){
     $('dlgBody').style.whiteSpace = 'pre-line';
     $('year').textContent = new Date().getFullYear();
-    setPartnerOpen(false);
-    $('partnerToggle').onclick = () => setPartnerOpen(!$('partnerCard').classList.contains('is-open'));
-    $('partnerInfo').onclick = () => ask({title:'Accountability Partner', ok:'Got it', cancel:false,
-      body:'Choose who must approve before you can turn a blocking feature off.\n\nFriend: a trusted person approves by email (requires login).\nMyself: you type random text within a time limit.\nTimeDelay: you wait 24 hours.'});
-    $('btnPartner').onclick = async () => {
-      if(!(await gate('Accountability Partner settings', 'partner'))) return;
-      const prev = { mode: state.partnerMode, email: state.partnerEmail, pending: clone(state.pending) };
-      state.partnerMode = ''; state.partnerEmail = ''; state.pending = {friend:null, delay:{}};
-      if(isApiAuthed()){
-        const ok = await saveToServer();
-        if(!ok){ state.partnerMode = prev.mode; state.partnerEmail = prev.email; state.pending = prev.pending; renderBlocking(); return; }
-      } else {
-        save(true);
-      }
-      renderBlocking(); toast('Accountability Partner turned off');
-    };
     $('fabFocus').onclick = focusClick;
     $('fabAdd').onclick = addItem;
     $('segMain').onclick = e => { const b = e.target.closest('button'); if(b){ mainTab = b.dataset.v; renderList(); } };
@@ -1058,6 +1026,15 @@
     $('otpForm').onsubmit = submitOtp;
     $('otpResend').onclick = resendOtp;
     $('otpBack').onclick = () => renderAccount();
+    $('btnPartner').onclick = async () => {
+      if(!(await gate('Accountability settings','partner'))) return;
+      const previous={mode:state.partnerMode,email:state.partnerEmail,pending:clone(state.pending)};
+      state.partnerMode=''; state.partnerEmail=''; state.pending={friend:null,delay:{}};
+      if(isApiAuthed() && !(await saveToServer())){
+        state.partnerMode=previous.mode; state.partnerEmail=previous.email; state.pending=previous.pending; renderBlocking(); return;
+      }
+      save(true); renderBlocking(); toast('Accountability turned off');
+    };
     $('resetRequestForm').onsubmit = submitResetRequest;
     $('resetForm').onsubmit = submitReset;
     $('resetBack').onclick = () => { authMode = 'login'; renderAccount(); };

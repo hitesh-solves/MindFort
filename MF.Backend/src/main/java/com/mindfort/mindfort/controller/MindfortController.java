@@ -4,6 +4,8 @@ import com.mindfort.mindfort.entity.AppUser;
 import com.mindfort.mindfort.service.ApiException;
 import com.mindfort.mindfort.service.MindfortService;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
@@ -238,6 +240,16 @@ public class MindfortController {
         return service.startDelay(requireUser(auth), body.get("featureKey"));
     }
 
+    @PostMapping("/accountability/myself/challenge")
+    public Map<String, Object> myselfChallenge(Authentication auth, @RequestBody Map<String, String> body) {
+        return service.startMyselfChallenge(requireUser(auth), body.get("featureKey"));
+    }
+
+    @PostMapping("/accountability/myself/verify")
+    public Map<String, Object> verifyMyselfChallenge(Authentication auth, @RequestBody Map<String, String> body) {
+        return service.verifyMyselfChallenge(requireUser(auth), body.get("featureKey"), body.get("response"));
+    }
+
     @PostMapping("/accountability/delay/cancel")
     public Map<String, Object> cancelDelay(Authentication auth, @RequestBody Map<String, String> body) {
         return service.cancelDelay(requireUser(auth), body.get("featureKey"));
@@ -266,6 +278,63 @@ public class MindfortController {
     @GetMapping("/accountability/invite/info")
     public Map<String, Object> emailInviteInfo(@RequestParam String token) {
         return service.emailInviteInfo(token);
+    }
+
+    @GetMapping(value = "/accountability/invite/action", produces = MediaType.TEXT_HTML_VALUE)
+    public ResponseEntity<String> inviteActionConfirmation(
+            @RequestParam String token, @RequestParam String decision) {
+        if (!"accept".equalsIgnoreCase(decision) && !"reject".equalsIgnoreCase(decision)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid invitation action.");
+        }
+        Map<String, Object> info = service.emailInviteInfo(token);
+        String inviter = htmlEscape(String.valueOf(info.get("inviterEmail")));
+        String action = decision.toLowerCase(java.util.Locale.ROOT);
+        String verb = "accept".equals(action) ? "Accept" : "Reject";
+        String body = "<!doctype html><html lang='en'><meta charset='utf-8'>"
+                + "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                + "<title>MindFort invitation</title><body style='font:16px Arial,sans-serif;color:#28313b;background:#f6f7f9;padding:32px'>"
+                + "<main style='max-width:520px;margin:8vh auto;background:#fff;padding:32px;border-radius:14px'>"
+                + "<h1 style='color:#ef5b4e'>Accountability Partner request</h1><p><strong>" + inviter
+                + "</strong> invited you to connect on MindFort.</p><p>Confirm if you want to "
+                + verb.toLowerCase(java.util.Locale.ROOT) + " this request. Opening the email link alone does not change its status.</p>"
+                + "<form method='post' action='/api/accountability/invite/action'>"
+                + "<input type='hidden' name='token' value='" + htmlEscape(token) + "'>"
+                + "<input type='hidden' name='decision' value='" + action + "'>"
+                + "<button style='background:#ef5b4e;color:white;border:0;border-radius:7px;padding:12px 22px;font-size:16px' type='submit'>Confirm "
+                + verb + "</button></form></main></body></html>";
+        return safeInviteHtml(body);
+    }
+
+    @PostMapping(value = "/accountability/invite/action", consumes = MediaType.APPLICATION_FORM_URLENCODED_VALUE,
+            produces = MediaType.TEXT_HTML_VALUE)
+    public ResponseEntity<String> respondToInviteFromEmail(
+            @RequestParam String token, @RequestParam String decision) {
+        if (!"accept".equalsIgnoreCase(decision) && !"reject".equalsIgnoreCase(decision)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid invitation action.");
+        }
+        Map<String, Object> result = service.respondEmailInvitePublic(token, "accept".equalsIgnoreCase(decision));
+        String status = "accepted".equals(result.get("status")) ? "Accepted" : "Rejected";
+        String body = "<!doctype html><html lang='en'><meta charset='utf-8'>"
+                + "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                + "<title>MindFort invitation updated</title><body style='font:16px Arial,sans-serif;color:#28313b;background:#f6f7f9;padding:32px'>"
+                + "<main style='max-width:520px;margin:8vh auto;background:#fff;padding:32px;border-radius:14px'>"
+                + "<h1 style='color:#ef5b4e'>Invitation " + status + "</h1><p>Your response was recorded. You can close this page.</p>"
+                + "</main></body></html>";
+        return safeInviteHtml(body);
+    }
+
+    private static ResponseEntity<String> safeInviteHtml(String body) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.setContentType(MediaType.TEXT_HTML);
+        headers.setCacheControl("no-store");
+        headers.set("Referrer-Policy", "no-referrer");
+        headers.set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'");
+        return new ResponseEntity<>(body, headers, HttpStatus.OK);
+    }
+
+    private static String htmlEscape(String value) {
+        return value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+                .replace("\"", "&quot;").replace("'", "&#39;");
     }
 
     @PostMapping("/accountability/invite/respond")

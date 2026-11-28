@@ -6,9 +6,8 @@ import java.time.Instant;
 /**
  * Email-based accountability invitation. Unlike FriendInvitation (which links
  * two existing AppUser rows), this supports inviting any email address —
- * including people who do not have a MindFort account yet. Acceptance happens
- * inside MindFort via a secure single-use token; the email link alone never
- * approves anything.
+ * including people who do not have a MindFort account yet. A secure, expiring
+ * token opens a confirmation page; the status changes only after its POST action.
  */
 @Entity
 @Table(name = "email_invitations")

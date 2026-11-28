@@ -7,6 +7,8 @@ import jakarta.mail.Address;
 import jakarta.mail.Session;
 import jakarta.mail.internet.InternetAddress;
 import jakarta.mail.internet.MimeMessage;
+import jakarta.mail.Multipart;
+import jakarta.mail.Part;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
@@ -87,6 +89,22 @@ class EmailServiceMimeTests {
     }
 
     @Test
+    void accountabilityInvitationContainsSeparateAcceptAndRejectConfirmationLinks() throws Exception {
+        String link = "https://mindfort.example/api/accountability/invite/action?token=unique-token";
+        assertTrue(emailService.sendFriendInviteEmail(
+                "partner.recipient@example.test", "trusted.person@example.test", link));
+
+        MimeMessage message = capturedMessage();
+        assertEquals("MindFort Accountability Partner request from trusted.person@example.test", message.getSubject());
+        String html = findHtmlPart(message);
+        assertFalse(html.isBlank(), describeMime(message));
+        assertTrue(html.contains(link + "&amp;decision=accept"));
+        assertTrue(html.contains(link + "&amp;decision=reject"));
+        assertTrue(html.contains("Opening a button shows a confirmation page"));
+        assertFalse(html.contains("create an account"));
+    }
+
+    @Test
     void displayNameCanBeOverriddenByConfiguration() throws Exception {
         ReflectionTestUtils.setField(configuration, "fromName", "MindFort Support");
 
@@ -104,6 +122,28 @@ class EmailServiceMimeTests {
         ArgumentCaptor<MimeMessage> captor = ArgumentCaptor.forClass(MimeMessage.class);
         verify(mailSender).send(captor.capture());
         return captor.getValue();
+    }
+
+    private String findHtmlPart(Part part) throws Exception {
+        Object content = part.getContent();
+        if (part.isMimeType("text/html") && content instanceof String text) return text;
+        if (content instanceof Multipart multipart) {
+            for (int i = 0; i < multipart.getCount(); i++) {
+                String nested = findHtmlPart(multipart.getBodyPart(i));
+                if (!nested.isBlank()) return nested;
+            }
+        }
+        return "";
+    }
+
+    private String describeMime(Part part) throws Exception {
+        Object content = part.getContent();
+        if (content instanceof Multipart multipart) {
+            StringBuilder out = new StringBuilder(part.getContentType()).append('[').append(multipart.getCount()).append(']');
+            for (int i = 0; i < multipart.getCount(); i++) out.append(' ').append(describeMime(multipart.getBodyPart(i)));
+            return out.toString();
+        }
+        return part.getContentType();
     }
 
     private void assertFromAndRecipient(MimeMessage message, String expectedRecipient) throws Exception {

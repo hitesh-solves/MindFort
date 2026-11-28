@@ -41,6 +41,7 @@ public class SmtpDiagnosticService {
                 configuration.missingVariables(),
                 SmtpStatus.NOT_CONFIGURED,
                 Instant.now(),
+                null,
                 null
         );
     }
@@ -54,7 +55,8 @@ public class SmtpDiagnosticService {
                     missing,
                     report == null ? SmtpStatus.NOT_CONFIGURED : report.lastDeliveryStatus(),
                     report == null ? Instant.now() : report.lastDeliveryAt(),
-                    null
+                    null,
+                    report == null ? null : report.lastDeliveryErrorClass()
             );
             log.warn("[MindFort Mail] SMTP readiness: NOT_CONFIGURED; missing variables: {}",
                     String.join(", ", missing));
@@ -76,7 +78,8 @@ public class SmtpDiagnosticService {
                     List.of(),
                     report == null ? SmtpStatus.READY : report.lastDeliveryStatus(),
                     report == null ? Instant.now() : report.lastDeliveryAt(),
-                    null
+                    null,
+                    report == null ? null : report.lastDeliveryErrorClass()
             );
             log.info("[MindFort Mail] SMTP readiness: READY");
         } catch (Exception ex) {
@@ -87,7 +90,8 @@ public class SmtpDiagnosticService {
                     List.of(),
                     report == null ? status : report.lastDeliveryStatus(),
                     report == null ? Instant.now() : report.lastDeliveryAt(),
-                    safeErrorClass(ex)
+                    safeErrorClass(ex),
+                    report == null ? null : report.lastDeliveryErrorClass()
             );
             log.warn("[MindFort Mail] SMTP readiness: {} ({})", status, safeErrorClass(ex));
         } finally {
@@ -108,6 +112,10 @@ public class SmtpDiagnosticService {
     }
 
     public void recordDelivery(SmtpStatus status) {
+        recordDelivery(status, null);
+    }
+
+    public void recordDelivery(SmtpStatus status, Exception exception) {
         synchronized (this) {
             Report previous = current();
             report = new Report(
@@ -116,7 +124,8 @@ public class SmtpDiagnosticService {
                     previous.missingVariables(),
                     status,
                     Instant.now(),
-                    previous.lastErrorClass()
+                    previous.lastErrorClass(),
+                    exception == null ? null : safeErrorClass(exception)
             );
         }
     }
@@ -166,7 +175,8 @@ public class SmtpDiagnosticService {
             List<String> missingVariables,
             SmtpStatus lastDeliveryStatus,
             Instant lastDeliveryAt,
-            String lastErrorClass
+            String lastErrorClass,
+            String lastDeliveryErrorClass
     ) {
         public Report {
             missingVariables = missingVariables == null ? List.of() : List.copyOf(missingVariables);

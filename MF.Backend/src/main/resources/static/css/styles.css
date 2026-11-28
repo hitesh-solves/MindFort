@@ -64,6 +64,18 @@ ul{list-style:none}
 .opt.on .dot::after{content:"";position:absolute;inset:3px;border-radius:50%;background:var(--coral)}
 .opt-t strong{display:block;font-size:.95rem;font-weight:600}
 .opt-t small{display:block;color:var(--muted);font-size:.8rem;line-height:1.35;margin-top:2px}
+.partner{padding:16px}
+.partner-heading{display:flex;align-items:center;gap:10px}
+.partner-heading .ic{color:var(--coral)}
+.partner-instructions,.partner-note{color:var(--muted);font-size:.88rem;margin:12px 0}
+.partner-request-form{display:grid;gap:12px;margin-top:12px}
+.partner-request-form .field{margin:0}
+.partner-status-row{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-top:14px;min-height:42px}
+.partner-status-email{min-width:0;overflow-wrap:anywhere;font-weight:500}
+.partner-state{display:inline-flex;align-items:center;justify-content:center;border-radius:999px;padding:5px 12px;font-size:.82rem;font-weight:600;white-space:nowrap}
+.partner-state-pending{color:var(--coral-d);background:var(--coral-soft)}
+.partner-state-accepted{color:#18794e;background:#e7f5ed}
+.partner-state-rejected{color:#626b76;background:#eef0f3}
 
 /* sections: single vertical stack across all screen sizes */
 #sections{width:100%;display:flex;flex-direction:column;gap:16px}

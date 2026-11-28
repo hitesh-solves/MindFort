@@ -84,6 +84,7 @@ public class SecurityConfig {
                     "/api/auth/otp-policy", "/api/auth/forgot-password", "/api/auth/reset-password",
                     "/api/accountability/approve/info", "/api/accountability/approve",
                     "/api/accountability/invite/info",
+                    "/api/accountability/invite/action",
                     "/api/device/pair/redeem"
                 ).permitAll()
                 .requestMatchers("/h2-console/**").denyAll()

@@ -81,6 +81,8 @@ public class MindfortService {
     private final ExternalListService externalListService;
     private final PlatformTransactionManager transactionManager;
     private final SecureRandom random = new SecureRandom();
+    private final Map<String, Object[]> myselfChallenges = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Map<String, Long> myselfGrants = new java.util.concurrent.ConcurrentHashMap<>();
     private final Map<String, long[]> pairCodes = new java.util.concurrent.ConcurrentHashMap<>();
     private final Map<String, String> pairUsers = new java.util.concurrent.ConcurrentHashMap<>();
 
@@ -202,6 +204,7 @@ public class MindfortService {
         res.put("cooldownUntil", otpCooldownUntil(Instant.now()));
         if (!mailed) {
             res.put("emailFailure", emailService.lastDeliveryStatus().name());
+            res.put("emailFailureClass", emailService.lastDeliveryErrorClass());
             res.put("message", "Account created, but the verification email could not be sent. Check your email settings and try again.");
         }
         return res;
@@ -249,6 +252,7 @@ public class MindfortService {
         res.put("cooldownUntil", otpCooldownUntil(Instant.now()));
         if (!mailed) {
             res.put("emailFailure", emailService.lastDeliveryStatus().name());
+            res.put("emailFailureClass", emailService.lastDeliveryErrorClass());
         }
         res.put("message", mailed
                 ? "Verification code sent to " + user.getEmail() + "."
@@ -471,7 +475,9 @@ public class MindfortService {
             for (Map.Entry<?, ?> e : rawToggles.entrySet()) {
                 String k = String.valueOf(e.getKey());
                 if (VALID_TOGGLES.contains(k)) {
-                    current.put(k, Boolean.TRUE.equals(e.getValue()));
+                    boolean next = Boolean.TRUE.equals(e.getValue());
+                    if (Boolean.TRUE.equals(current.get(k)) && !next) authorizeProtectedDisable(user, prefs, k);
+                    current.put(k, next);
                 }
             }
             prefs.setTogglesJson(encodeBooleanMap(current));
@@ -1086,6 +1092,58 @@ public class MindfortService {
         return Map.of("featureKey", key, "unlockAt", unlockAt);
     }
 
+    private void authorizeProtectedDisable(AppUser user, UserPreferences prefs, String featureKey) {
+        String mode = prefs.getPartnerMode();
+        if (mode == null || mode.isBlank()) return;
+        String userFeature = user.getId() + ":" + featureKey;
+        long now = System.currentTimeMillis();
+        if ("myself".equals(mode)) {
+            Long grant = myselfGrants.remove(userFeature);
+            if (grant == null || grant < now) throw new ApiException(HttpStatus.FORBIDDEN, "Complete the Myself challenge before disabling this feature.");
+            return;
+        }
+        if ("timedelay".equals(mode)) {
+            Long grant = myselfGrants.remove(userFeature);
+            if (grant == null || grant < now) throw new ApiException(HttpStatus.FORBIDDEN, "The 24-hour waiting period is still active.");
+            return;
+        }
+        if ("friend".equals(mode)) {
+            Long grant = myselfGrants.remove(userFeature);
+            if (grant == null || grant < now) throw new ApiException(HttpStatus.FORBIDDEN, "Friend approval is required before disabling this feature.");
+        }
+    }
+
+    public Map<String, Object> startMyselfChallenge(AppUser user, String featureKey) {
+        String key = requireFeatureKey(featureKey);
+        String alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+        StringBuilder challenge = new StringBuilder(18);
+        for (int i = 0; i < 18; i++) challenge.append(alphabet.charAt(random.nextInt(alphabet.length())));
+        long expiresAt = System.currentTimeMillis() + 60_000L;
+        myselfChallenges.put(user.getId() + ":" + key, new Object[]{challenge.toString(), expiresAt});
+        return Map.of("challenge", challenge.toString(), "expiresAt", expiresAt);
+    }
+
+    public Map<String, Object> verifyMyselfChallenge(AppUser user, String featureKey, String response) {
+        String key = requireFeatureKey(featureKey);
+        String mapKey = user.getId() + ":" + key;
+        Object[] challenge = myselfChallenges.remove(mapKey);
+        if (challenge == null || ((Number) challenge[1]).longValue() < System.currentTimeMillis()) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Challenge expired. Generate a new challenge.");
+        }
+        if (!(response instanceof String submitted) || !MessageDigest.isEqual(
+                ((String) challenge[0]).getBytes(StandardCharsets.UTF_8), submitted.getBytes(StandardCharsets.UTF_8))) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "The text did not match. Nothing was changed.");
+        }
+        myselfGrants.put(mapKey, System.currentTimeMillis() + 60_000L);
+        return Map.of("verified", true);
+    }
+
+    private String requireFeatureKey(String featureKey) {
+        String key = featureKey == null ? "" : featureKey.trim();
+        if (key.isEmpty() || key.length() > MAX_FEATURE_KEY_LENGTH) throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid feature key.");
+        return key;
+    }
+
     @Transactional
     public Map<String, Object> cancelDelay(AppUser user, String featureKey) {
         String key = (featureKey == null || featureKey.isBlank()) ? "partner" : featureKey.trim();
@@ -1103,6 +1161,7 @@ public class MindfortService {
         }
         delays.remove(key);
         prefs.setPendingDelayJson(encodeLongMap(delays));
+        myselfGrants.put(user.getId() + ":" + key, System.currentTimeMillis() + 60_000L);
         prefsRepo.save(prefs);
         bumpRuleVersion(user);
         return Map.of("cancelled", true, "featureKey", key);
@@ -1714,43 +1773,40 @@ public class MindfortService {
             throw new ApiException(HttpStatus.BAD_REQUEST, "You cannot invite yourself.");
         }
 
-        // Registered invitees keep the existing FriendInvitation path (they can
-        // also accept via the emailed token link — both lead to the same state).
-        Optional<AppUser> existing = userRepo.findByEmail(email);
+        Instant now = Instant.now();
         List<EmailInvitation.Status> activeEmail = List.of(
                 EmailInvitation.Status.PENDING, EmailInvitation.Status.ACCEPTED);
-        // Cross-store dedupe: an active email invitation already covers this
-        // address regardless of registration state.
-        if (emailInviteRepo.existsByInviterIdAndInviteeEmailIgnoreCaseAndStatusIn(
-                inviter.getId(), email, activeEmail)) {
+        for (EmailInvitation old : emailInviteRepo.findByInviterIdOrderByCreatedAtDesc(inviter.getId())) {
+            if (old.getInviteeEmail().equalsIgnoreCase(email)
+                    && old.getStatus() == EmailInvitation.Status.PENDING
+                    && (old.getTokenExpiresAt() == null || !old.getTokenExpiresAt().isAfter(now))) {
+                old.setStatus(EmailInvitation.Status.REVOKED);
+                old.setRespondedAt(now);
+                emailInviteRepo.save(old);
+            }
+        }
+        boolean emailPairExists = emailInviteRepo.findByInviterIdOrderByCreatedAtDesc(inviter.getId()).stream()
+                .anyMatch(old -> old.getInviteeEmail().equalsIgnoreCase(email)
+                        && activeEmail.contains(old.getStatus()));
+        boolean reverseEmailPairExists = emailInviteRepo
+                .findByInviteeEmailIgnoreCaseOrderByCreatedAtDesc(inviter.getEmail()).stream()
+                .anyMatch(old -> old.getInviter().getEmail().equalsIgnoreCase(email)
+                        && (old.getStatus() == EmailInvitation.Status.ACCEPTED
+                        || (old.getStatus() == EmailInvitation.Status.PENDING
+                        && old.getTokenExpiresAt() != null && old.getTokenExpiresAt().isAfter(now))));
+        Optional<AppUser> existing = userRepo.findByEmail(email);
+        List<FriendInvitation.Status> activeFriends = List.of(
+                FriendInvitation.Status.PENDING, FriendInvitation.Status.ACCEPTED);
+        boolean friendPairExists = existing.isPresent()
+                && (friendRepo.existsByInviterIdAndInviteeIdAndStatusIn(
+                        inviter.getId(), existing.get().getId(), activeFriends)
+                    || friendRepo.existsByInviterIdAndInviteeIdAndStatusIn(
+                        existing.get().getId(), inviter.getId(), activeFriends));
+        if (emailPairExists || reverseEmailPairExists || friendPairExists) {
             throw new ApiException(HttpStatus.CONFLICT,
                     "An invitation or connection with this person already exists.");
         }
-        if (existing.isPresent()) {
-            AppUser invitee = existing.get();
-            String a = inviter.getId(), b = invitee.getId();
-            List<FriendInvitation.Status> active = List.of(
-                    FriendInvitation.Status.PENDING, FriendInvitation.Status.ACCEPTED);
-            if (friendRepo.existsByInviterIdAndInviteeIdAndStatusIn(a, b, active)
-                    || friendRepo.existsByInviterIdAndInviteeIdAndStatusIn(b, a, active)) {
-                throw new ApiException(HttpStatus.CONFLICT,
-                        "An invitation or connection with this person already exists.");
-            }
-            FriendInvitation inv = new FriendInvitation();
-            inv.setInviter(inviter);
-            inv.setInvitee(invitee);
-            inv.setStatus(FriendInvitation.Status.PENDING);
-            friendRepo.save(inv);
-            try { emailService.sendFriendInviteEmail(email, inviter.getEmail(), null); } catch (Exception ignored) { }
-            Map<String, Object> res = new LinkedHashMap<>();
-            res.put("invited", true);
-            res.put("email", email);
-            res.put("message", "Invitation sent to " + email + ". They can accept it from their dashboard.");
-            return res;
-        }
 
-        // Unregistered email: secure token invitation; they accept inside MindFort
-        // after signing up — the link alone never approves anything.
         byte[] raw = new byte[32];
         random.nextBytes(raw);
         String token = Base64.getUrlEncoder().withoutPadding().encodeToString(raw);
@@ -1758,19 +1814,28 @@ public class MindfortService {
         inv.setInviter(inviter);
         inv.setInviteeEmail(email);
         inv.setTokenHash(hashResetToken(token));
-        inv.setTokenExpiresAt(Instant.now().plus(7, ChronoUnit.DAYS));
+        inv.setTokenExpiresAt(now.plus(7, ChronoUnit.DAYS));
         emailInviteRepo.save(inv);
 
-        String link = publicBaseUrl.replaceAll("/+$", "") + "/#invite/" + token;
-        try { emailService.sendFriendInviteEmail(email, inviter.getEmail(), link); } catch (Exception ignored) { }
+        String link = publicBaseUrl.replaceAll("/+$", "")
+                + "/api/accountability/invite/action?token=" + token;
+        if (!emailService.sendFriendInviteEmail(email, inviter.getEmail(), link)) {
+            throw new ApiException(HttpStatus.BAD_GATEWAY,
+                    "Invitation email could not be sent. No pending request was created.");
+        }
+        UserPreferences prefs = getOrCreatePrefs(inviter);
+        prefs.setPartnerMode("friend");
+        prefs.setPartnerEmail(email);
+        prefs.setRuleVersion(prefs.getRuleVersion() + 1);
+        prefsRepo.save(prefs);
 
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("invited", true);
         res.put("email", email);
-        res.put("message", "Invitation sent to " + email + ". They can accept it after signing up.");
+        res.put("status", "pending");
+        res.put("message", "Accountability Partner request sent to " + email + ".");
         return res;
     }
-
     /** Public invite details for the emailed token link. Never mutates state. */
     @Transactional(readOnly = true)
     public Map<String, Object> emailInviteInfo(String rawToken) {
@@ -1795,37 +1860,36 @@ public class MindfortService {
         if (inv.getInviter().getId().equals(user.getId())) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "You cannot respond to your own invitation.");
         }
-        if (inv.getStatus() != EmailInvitation.Status.PENDING) {
-            throw new ApiException(HttpStatus.CONFLICT, "This invitation has already been answered.");
+        return decideEmailInvite(inv, user, accept);
+    }
+
+    /** Public, token-authorized action from the email confirmation page. */
+    @Transactional
+    public Map<String, Object> respondEmailInvitePublic(String rawToken, boolean accept) {
+        EmailInvitation inv = findEmailInvite(rawToken);
+        AppUser recipient = userRepo.findByEmail(inv.getInviteeEmail()).orElse(null);
+        return decideEmailInvite(inv, recipient, accept);
+    }
+
+    private Map<String, Object> decideEmailInvite(EmailInvitation inv, AppUser recipient, boolean accept) {
+        if (inv.getStatus() != EmailInvitation.Status.PENDING
+                || inv.getTokenExpiresAt() == null
+                || !inv.getTokenExpiresAt().isAfter(Instant.now())) {
+            throw new ApiException(HttpStatus.CONFLICT, "This invitation has already been answered or expired.");
         }
         inv.setStatus(accept ? EmailInvitation.Status.ACCEPTED : EmailInvitation.Status.REJECTED);
         inv.setRespondedAt(Instant.now());
         emailInviteRepo.save(inv);
-
         if (accept) {
-            // materialize the friendship record used by the rest of the app
-            List<FriendInvitation.Status> active = List.of(
-                    FriendInvitation.Status.PENDING, FriendInvitation.Status.ACCEPTED);
-            String a = inv.getInviter().getId(), b = user.getId();
-            boolean dup = friendRepo.existsByInviterIdAndInviteeIdAndStatusIn(a, b, active)
-                    || friendRepo.existsByInviterIdAndInviteeIdAndStatusIn(b, a, active);
-            if (!dup) {
-                FriendInvitation f = new FriendInvitation();
-                f.setInviter(inv.getInviter());
-                f.setInvitee(user);
-                f.setStatus(FriendInvitation.Status.ACCEPTED);
-                f.setRespondedAt(Instant.now());
-                friendRepo.save(f);
-            }
+            configurePartner(inv.getInviter(), inv.getInviteeEmail());
+            if (recipient != null) configurePartner(recipient, inv.getInviter().getEmail());
         }
         try {
-            emailService.sendInviteDecisionEmail(inv.getInviter().getEmail(),
-                    inv.getInviteeEmail(), accept);
+            emailService.sendInviteDecisionEmail(inv.getInviter().getEmail(), inv.getInviteeEmail(), accept);
         } catch (Exception ignored) { }
-
         Map<String, Object> res = new LinkedHashMap<>();
-        res.put("accepted", accept);
-        res.put("inviterEmail", inv.getInviter().getEmail());
+        res.put("status", accept ? "accepted" : "rejected");
+        res.put("email", inv.getInviteeEmail());
         return res;
     }
 
@@ -1843,32 +1907,18 @@ public class MindfortService {
                 || !inv.getTokenExpiresAt().isAfter(Instant.now())) {
             throw new ApiException(HttpStatus.GONE, "This invitation is no longer valid.");
         }
-        inv.setStatus(accept ? EmailInvitation.Status.ACCEPTED : EmailInvitation.Status.REJECTED);
-        inv.setRespondedAt(Instant.now());
-        emailInviteRepo.save(inv);
-        if (accept) {
-            List<FriendInvitation.Status> active = List.of(
-                    FriendInvitation.Status.PENDING, FriendInvitation.Status.ACCEPTED);
-            String a = inv.getInviter().getId(), b = user.getId();
-            boolean dup = friendRepo.existsByInviterIdAndInviteeIdAndStatusIn(a, b, active)
-                    || friendRepo.existsByInviterIdAndInviteeIdAndStatusIn(b, a, active);
-            if (!dup) {
-                FriendInvitation f = new FriendInvitation();
-                f.setInviter(inv.getInviter());
-                f.setInvitee(user);
-                f.setStatus(FriendInvitation.Status.ACCEPTED);
-                f.setRespondedAt(Instant.now());
-                friendRepo.save(f);
-            }
+        return decideEmailInvite(inv, user, accept);
+    }
+
+    private void configurePartner(AppUser user, String partnerEmail) {
+        UserPreferences prefs = getOrCreatePrefs(user);
+        if (!"friend".equals(prefs.getPartnerMode())
+                || !partnerEmail.equalsIgnoreCase(prefs.getPartnerEmail())) {
+            prefs.setPartnerMode("friend");
+            prefs.setPartnerEmail(partnerEmail);
+            prefs.setRuleVersion(prefs.getRuleVersion() + 1);
+            prefsRepo.save(prefs);
         }
-        try {
-            emailService.sendInviteDecisionEmail(inv.getInviter().getEmail(),
-                    inv.getInviteeEmail(), accept);
-        } catch (Exception ignored) { }
-        Map<String, Object> res = new LinkedHashMap<>();
-        res.put("accepted", accept);
-        res.put("inviterEmail", inv.getInviter().getEmail());
-        return res;
     }
 
     private EmailInvitation findEmailInvite(String rawToken) {
@@ -1888,12 +1938,40 @@ public class MindfortService {
         return inv;
     }
 
+    private void acceptFriendship(AppUser inviter, AppUser invitee) {
+        for (FriendInvitation existing : friendRepo.findByStatus(FriendInvitation.Status.PENDING)) {
+            boolean pair = (existing.getInviter().getId().equals(inviter.getId())
+                    && existing.getInvitee().getId().equals(invitee.getId()))
+                    || (existing.getInviter().getId().equals(invitee.getId())
+                    && existing.getInvitee().getId().equals(inviter.getId()));
+            if (pair) {
+                existing.setStatus(FriendInvitation.Status.ACCEPTED);
+                existing.setRespondedAt(Instant.now());
+                friendRepo.save(existing);
+                return;
+            }
+        }
+        List<FriendInvitation.Status> accepted = List.of(FriendInvitation.Status.ACCEPTED);
+        if (friendRepo.existsByInviterIdAndInviteeIdAndStatusIn(
+                inviter.getId(), invitee.getId(), accepted)
+                || friendRepo.existsByInviterIdAndInviteeIdAndStatusIn(
+                invitee.getId(), inviter.getId(), accepted)) return;
+        FriendInvitation friendship = new FriendInvitation();
+        friendship.setInviter(inviter);
+        friendship.setInvitee(invitee);
+        friendship.setStatus(FriendInvitation.Status.ACCEPTED);
+        friendship.setRespondedAt(Instant.now());
+        friendRepo.save(friendship);
+    }
+
     /** Sent/received email invitations for the friends UI status display. */
     @Transactional(readOnly = true)
     public Map<String, Object> listEmailInvites(AppUser user) {
         List<Map<String, Object>> sent = new ArrayList<>();
         for (EmailInvitation inv : emailInviteRepo.findByInviterIdOrderByCreatedAtDesc(user.getId())) {
             if (inv.getStatus() == EmailInvitation.Status.REVOKED) continue;
+            if (inv.getStatus() == EmailInvitation.Status.PENDING
+                    && (inv.getTokenExpiresAt() == null || !inv.getTokenExpiresAt().isAfter(Instant.now()))) continue;
             // hide invites already covered by an active friend relationship so
             // the same email never appears as both Connected and Pending
             Optional<AppUser> other = userRepo.findByEmail(inv.getInviteeEmail());
@@ -1916,11 +1994,20 @@ public class MindfortService {
         List<Map<String, Object>> received = new ArrayList<>();
         for (EmailInvitation inv : emailInviteRepo
                 .findByInviteeEmailIgnoreCaseOrderByCreatedAtDesc(user.getEmail())) {
-            if (inv.getStatus() != EmailInvitation.Status.PENDING) continue;
-            if (!inv.getTokenExpiresAt().isAfter(Instant.now())) continue;
+            if (inv.getStatus() == EmailInvitation.Status.REVOKED) continue;
+            if (inv.getStatus() == EmailInvitation.Status.PENDING
+                    && (inv.getTokenExpiresAt() == null || !inv.getTokenExpiresAt().isAfter(Instant.now()))) continue;
+            String inviterId = inv.getInviter().getId(), inviteeId = user.getId();
+            List<FriendInvitation.Status> activeFriends = List.of(
+                    FriendInvitation.Status.PENDING, FriendInvitation.Status.ACCEPTED);
+            if (friendRepo.existsByInviterIdAndInviteeIdAndStatusIn(inviterId, inviteeId, activeFriends)
+                    || friendRepo.existsByInviterIdAndInviteeIdAndStatusIn(inviteeId, inviterId, activeFriends)) {
+                continue;
+            }
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("id", inv.getId());
             m.put("fromEmail", inv.getInviter().getEmail());
+            m.put("status", inv.getStatus().name().toLowerCase());
             m.put("createdAt", inv.getCreatedAt().toString());
             received.add(m);
         }
@@ -2068,31 +2155,51 @@ public class MindfortService {
         if (!party) {
             throw new ApiException(HttpStatus.FORBIDDEN, "Not your connection.");
         }
-        // Pending sent invites can be revoked; accepted friendships or pending received are removed/rejected.
+        // Only the sender may cancel a pending invitation. The recipient uses
+        // the explicit accept/reject endpoints.
         if (inv.getStatus() == FriendInvitation.Status.PENDING && inv.getInviter().getId().equals(user.getId())) {
             inv.setStatus(FriendInvitation.Status.REVOKED);
             inv.setRespondedAt(Instant.now());
             friendRepo.save(inv);
         } else if (inv.getStatus() == FriendInvitation.Status.PENDING) {
-            inv.setStatus(FriendInvitation.Status.REJECTED);
-            inv.setRespondedAt(Instant.now());
-            friendRepo.save(inv);
+            throw new ApiException(HttpStatus.FORBIDDEN, "Only the sender can cancel this invitation.");
         } else {
             friendRepo.delete(inv);
         }
-        // if the removed friend was the configured accountability partner,
-        // clear partnerEmail so no stale partner reference remains
         AppUser other = inv.getInviter().getId().equals(user.getId()) ? inv.getInvitee() : inv.getInviter();
+        if (inv.getStatus() != FriendInvitation.Status.PENDING) {
+            retireEmailInvites(user, other.getEmail());
+            retireEmailInvites(other, user.getEmail());
+            clearPartnerConfiguration(user, other.getEmail());
+            clearPartnerConfiguration(other, user.getEmail());
+        }
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("removed", true);
+        return res;
+    }
+
+    private void retireEmailInvites(AppUser inviter, String inviteeEmail) {
+        if (inviteeEmail == null) return;
+        for (EmailInvitation emailInvite : emailInviteRepo.findByInviterIdOrderByCreatedAtDesc(inviter.getId())) {
+            if (emailInvite.getInviteeEmail().equalsIgnoreCase(inviteeEmail)
+                    && (emailInvite.getStatus() == EmailInvitation.Status.PENDING
+                    || emailInvite.getStatus() == EmailInvitation.Status.ACCEPTED)) {
+                emailInvite.setStatus(EmailInvitation.Status.REVOKED);
+                emailInvite.setRespondedAt(Instant.now());
+                emailInviteRepo.save(emailInvite);
+            }
+        }
+    }
+
+    private void clearPartnerConfiguration(AppUser user, String partnerEmail) {
+        if (partnerEmail == null) return;
         prefsRepo.findById(user.getId()).ifPresent(p -> {
-            if (other.getEmail() != null && other.getEmail().equalsIgnoreCase(p.getPartnerEmail())) {
+            if (partnerEmail.equalsIgnoreCase(p.getPartnerEmail())) {
                 p.setPartnerEmail("");
                 if ("friend".equals(p.getPartnerMode())) p.setPartnerMode("");
                 prefsRepo.save(p);
             }
         });
-        Map<String, Object> res = new LinkedHashMap<>();
-        res.put("removed", true);
-        return res;
     }
 
     // ---------- Trusted-friend approval requests (secure token flow) ----------
@@ -2101,6 +2208,16 @@ public class MindfortService {
         for (FriendInvitation inv : friendRepo.findByStatus(FriendInvitation.Status.ACCEPTED)) {
             if (inv.getInviter().getId().equals(user.getId())) return inv.getInvitee();
             if (inv.getInvitee().getId().equals(user.getId())) return inv.getInviter();
+        }
+        for (EmailInvitation inv : emailInviteRepo.findByInviterIdOrderByCreatedAtDesc(user.getId())) {
+            if (inv.getStatus() == EmailInvitation.Status.ACCEPTED) {
+                Optional<AppUser> account = userRepo.findByEmail(inv.getInviteeEmail());
+                if (account.isPresent()) return account.get();
+            }
+        }
+        for (EmailInvitation inv : emailInviteRepo
+                .findByInviteeEmailIgnoreCaseOrderByCreatedAtDesc(user.getEmail())) {
+            if (inv.getStatus() == EmailInvitation.Status.ACCEPTED) return inv.getInviter();
         }
         throw new ApiException(HttpStatus.CONFLICT,
                 "No connected trusted friend. Connect one first via the Friends section.");
@@ -2225,6 +2342,7 @@ public class MindfortService {
             if (r.getExpiresAt().isAfter(Instant.now())) {
                 r.setStatus(ApprovalRequest.Status.CONSUMED);
                 approvalRepo.save(r);
+                myselfGrants.put(requester.getId() + ":" + key, System.currentTimeMillis() + 60_000L);
                 return true;
             }
             r.setStatus(ApprovalRequest.Status.EXPIRED);

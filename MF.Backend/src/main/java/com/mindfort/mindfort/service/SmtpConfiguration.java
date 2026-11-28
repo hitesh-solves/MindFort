@@ -4,6 +4,7 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.mail.javamail.JavaMailSender;
 import org.springframework.stereotype.Component;
+import jakarta.annotation.PostConstruct;
 
 import java.util.ArrayList;
 import java.util.List;
@@ -35,8 +36,22 @@ public class SmtpConfiguration {
     @Value("${mindfort.mail.from-name:MindFort}")
     private String fromName = "MindFort";
 
+    @Value("${spring.mail.properties.mail.smtp.starttls.enable:true}")
+    private boolean startTlsEnabled = true;
+
+    @Value("${spring.mail.properties.mail.smtp.starttls.required:true}")
+    private boolean startTlsRequired = true;
+
     public SmtpConfiguration(@Autowired(required = false) JavaMailSender mailSender) {
         this.mailSender = mailSender;
+    }
+
+    @PostConstruct
+    void normalizeGmailAppPasswordForDelivery() {
+        if ("smtp.gmail.com".equalsIgnoreCase(host == null ? "" : host.trim())
+                && mailSender instanceof org.springframework.mail.javamail.JavaMailSenderImpl impl) {
+            impl.setPassword(normalizedPassword());
+        }
     }
 
     public boolean isMailSenderAvailable() {
@@ -63,6 +78,11 @@ public class SmtpConfiguration {
         }
         if (isBlank(from)) {
             missing.add("MINDFORT_MAIL_FROM or MAIL_FROM");
+        } else if (!isBlank(username) && !from.trim().equalsIgnoreCase(username.trim())) {
+            missing.add("MINDFORT_MAIL_FROM must match SMTP_USER");
+        }
+        if (!startTlsEnabled || !startTlsRequired) {
+            missing.add("SMTP_STARTTLS_REQUIRED must be true");
         }
         return List.copyOf(missing);
     }
@@ -84,7 +104,10 @@ public class SmtpConfiguration {
     }
 
     String getPassword() {
-        return password;
+        // Gmail displays app passwords in groups; IntelliJ preserves pasted
+        // separators, while Gmail SMTP expects the contiguous credential.
+        return "smtp.gmail.com".equalsIgnoreCase(host == null ? "" : host.trim())
+                ? normalizedPassword() : password;
     }
 
     public String getFrom() {
@@ -98,5 +121,9 @@ public class SmtpConfiguration {
 
     private static boolean isBlank(String value) {
         return value == null || value.isBlank();
+    }
+
+    private String normalizedPassword() {
+        return password == null ? "" : password.replaceAll("\\s+", "");
     }
 }
