@@ -301,32 +301,53 @@
   function renderFriends(){
     const box = $('friendsBox'); if(!box || !friendsData) return;
     box.innerHTML='';
-    const mk=(t,sub,btns)=>{ const r=friendRow(`<div class="label"><span><span class="name">${t}</span><small>${sub||''}</small></span></div>`); (btns||[]).forEach(b=>{const x=document.createElement('button');x.className='pill pill-outline';x.textContent=b.t;x.onclick=b.fn;r.append(x);}); box.append(r); };
-    (friendsData.received||[]).forEach(f=>mk('Invitation from '+f.fromEmail,'Tap accept to connect as accountability partners.',[
-      {t:'Accept',fn:async()=>{try{await MFAuth.request('/accountability/friends/'+f.id+'/accept','POST',{});toast('Connected with '+f.fromEmail);loadFriends();}catch(e){toast(e.message)}}},
-      {t:'Decline',fn:async()=>{try{await MFAuth.request('/accountability/friends/'+f.id+'/reject','POST',{});loadFriends();}catch(e){toast(e.message)}}}]));
-    (friendsData.friends||[]).forEach(f=>mk('Connected: '+f.email,'Accountability partner'+(f.direction==='sent'?' (you invited)':''),[
-      {t:'Remove',fn:async()=>{if(!(await ask({title:'Remove friend',body:'Remove '+f.email+' from your accountability friends?',ok:'Remove'})))return;try{await MFAuth.request('/accountability/friends/'+f.id,'DELETE');toast('Removed');loadFriends();}catch(e){toast(e.message)}}}]));
-    const connectedEmails = new Set((friendsData.friends||[]).map(f => String(f.email).toLowerCase()));
-    // email-based invitations: status-driven UI (Pending / Approved / Rejected)
+    // One row per email, one status: pending (red) / accepted (green) / rejected.
+    const rows = new Map(); // emailLower -> {email, status, sub, actions:[{t,fn,cls}]}
+    const put = (email, status, sub, actions) => {
+      const k = String(email).toLowerCase();
+      const rank = {accepted:3, pending:2, rejected:1, invited:0};
+      const cur = rows.get(k);
+      if(cur && rank[cur.status] >= rank[status]) return;
+      rows.set(k, {email, status, sub, actions: actions || []});
+    };
     const ei = friendsData.emailInvites || {sent:[],received:[]};
-    (ei.received||[]).forEach(f=>mk('Invitation from '+f.fromEmail,'Accountability partner invitation — accept or decline.',[
-      {t:'Accept',fn:async()=>{try{await MFAuth.request('/accountability/invites/'+f.id+'/respond','POST',{accept:true});toast('Connected with '+f.fromEmail);loadFriends();}catch(e){toast(e.message)}}},
-      {t:'Decline',fn:async()=>{try{await MFAuth.request('/accountability/invites/'+f.id+'/respond','POST',{accept:false});loadFriends();}catch(e){toast(e.message)}}}]));
+    (friendsData.friends||[]).forEach(f=>put(f.email,'accepted','Accepted accountability partner.',[
+      {t:'Remove',fn:async()=>{if(!(await ask({title:'Remove partner',body:'Remove '+f.email+' as your accountability partner?',ok:'Remove'})))return;try{await MFAuth.request('/accountability/friends/'+f.id,'DELETE');toast('Removed');loadFriends();}catch(e){toast(e.message)}}}]));
     (ei.sent||[]).forEach(f=>{
-      const st = f.status === 'accepted' ? 'Approved' : f.status === 'rejected' ? 'Rejected' : 'Pending';
-      if(st === 'Approved' && connectedEmails.has(String(f.email).toLowerCase())) return; // shown under Connected
-      const sub = st === 'Pending' ? 'Invitation sent — waiting for '+f.email+' to respond.'
-        : st === 'Approved' ? 'Accepted by '+f.email+'.'
-        : 'Declined by '+f.email+'.';
-      const btns = st === 'Pending' ? [{t:'Revoke',fn:async()=>{try{await MFAuth.request('/accountability/invites/'+f.id,'DELETE');loadFriends();}catch(e){toast(e.message)}}}] : [];
-      mk(f.email+' · '+st, sub, btns);
+      const st = f.status === 'accepted' ? 'accepted' : f.status === 'rejected' ? 'rejected' : 'pending';
+      const sub = st === 'pending' ? 'Invitation sent — waiting for response.'
+        : st === 'accepted' ? 'Accepted.' : 'Declined — you can invite again.';
+      const actions = st === 'pending' ? [{t:'Cancel',fn:async()=>{try{await MFAuth.request('/accountability/invites/'+f.id,'DELETE');loadFriends();}catch(e){toast(e.message)}}}] : [];
+      put(f.email, st, sub, actions);
     });
-    (friendsData.sent||[]).forEach(f=>mk('Invite pending: '+f.toEmail,'Waiting for them to accept.',[
-      {t:'Revoke',fn:async()=>{try{await MFAuth.request('/accountability/friends/'+f.id,'DELETE');loadFriends();}catch(e){toast(e.message)}}}]));
+    (friendsData.sent||[]).forEach(f=>put(f.toEmail,'pending','Invitation sent — waiting for response.',[
+      {t:'Cancel',fn:async()=>{try{await MFAuth.request('/accountability/friends/'+f.id,'DELETE');loadFriends();}catch(e){toast(e.message)}}}]));
+    // received invitations get Accept/Decline actions
+    const receivedAll = [
+      ...(ei.received||[]).map(f=>({email:f.fromEmail,id:f.id,kind:'email'})),
+      ...(friendsData.received||[]).map(f=>({email:f.fromEmail,id:f.id,kind:'friend'}))
+    ];
+    receivedAll.forEach(f=>{
+      const k = String(f.email).toLowerCase();
+      const cur = rows.get(k);
+      if(cur && cur.status !== 'rejected') return; // don't override active states
+      const respond = f.kind === 'email'
+        ? (acc)=>MFAuth.request('/accountability/invites/'+f.id+'/respond','POST',{accept:acc})
+        : (acc)=>MFAuth.request('/accountability/friends/'+f.id+(acc?'/accept':'/reject'),'POST',{});
+      put(f.email,'pending','Invitation from '+f.email+' — accept or decline.',[
+        {t:'Accept',fn:async()=>{try{await respond(true);toast('Connected with '+f.email);loadFriends();}catch(e){toast(e.message)}}},
+        {t:'Decline',fn:async()=>{try{await respond(false);loadFriends();}catch(e){toast(e.message)}}}]);
+    });
+    const statusLabel = {pending:'Pending', accepted:'Accepted', rejected:'Rejected'};
+    const statusCls = {pending:'', accepted:'', rejected:''};
+    rows.forEach(r=>{
+      const row = friendRow(`<div class="label"><span><span class="name">${r.email}</span><small>${r.sub}</small></span><span class="pill ${r.status==='accepted'?'pill-ok':r.status==='pending'?'pill-warn':'pill-outline'}">${statusLabel[r.status]}</span></div>`);
+      r.actions.forEach(b=>{const x=document.createElement('button');x.className='pill pill-outline';x.textContent=b.t;x.onclick=b.fn;row.append(x);});
+      box.append(row);
+    });
     const r=friendRow('<div class="label"><span><span class="name">Invite a friend</span><small>Any valid email address — no account needed</small></span></div>');
     const b=document.createElement('button');b.className='pill pill-outline';b.textContent='Invite';
-    b.onclick=async()=>{const v=await ask({title:'Invite friend',body:'Enter their MindFort account email.',input:'friend@example.com',ok:'Send invite'});if(typeof v!=='string')return;try{const res=await MFAuth.request('/accountability/friends/invite','POST',{email:v.trim()});toast(res.message||'Invitation sent');loadFriends();}catch(e){toast(e.message)}};
+    b.onclick=async()=>{const v=await ask({title:'Invite friend',body:'Enter any valid email address — they can join even without a MindFort account.',input:'friend@example.com',ok:'Send invite'});if(typeof v!=='string')return;try{const res=await MFAuth.request('/accountability/friends/invite','POST',{email:v.trim()});toast(res.message||'Invitation sent');loadFriends();}catch(e){toast(e.message)}};
     r.append(b);box.append(r);
   }
 
