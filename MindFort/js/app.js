@@ -324,7 +324,7 @@
     });
     (friendsData.sent||[]).forEach(f=>mk('Invite pending: '+f.toEmail,'Waiting for them to accept.',[
       {t:'Revoke',fn:async()=>{try{await MFAuth.request('/accountability/friends/'+f.id,'DELETE');loadFriends();}catch(e){toast(e.message)}}}]));
-    const r=friendRow('<div class="label"><span><span class="name">Invite a friend</span><small>Any email address — they can join even without an account</small></span></div>');
+    const r=friendRow('<div class="label"><span><span class="name">Invite a friend</span><small>Any valid email address — no account needed</small></span></div>');
     const b=document.createElement('button');b.className='pill pill-outline';b.textContent='Invite';
     b.onclick=async()=>{const v=await ask({title:'Invite friend',body:'Enter their MindFort account email.',input:'friend@example.com',ok:'Send invite'});if(typeof v!=='string')return;try{const res=await MFAuth.request('/accountability/friends/invite','POST',{email:v.trim()});toast(res.message||'Invitation sent');loadFriends();}catch(e){toast(e.message)}};
     r.append(b);box.append(r);
@@ -406,7 +406,7 @@
     })) return;
     let email = '';
     if(mode === 'friend'){            // collect + validate first so a typo never wastes an approval
-      const v = await ask({title:'Friend', body:'Enter the email address of the trusted person who will approve requests.', input:'friend@example.com', value:state.partnerEmail, ok:'Save'});
+      const v = await ask({title:'Friend', body:'Enter the email address of the trusted person who will approve requests. Any valid email works — they can join even without a MindFort account.', input:'friend@example.com', value:state.partnerEmail, ok:'Save'});
       if(typeof v !== 'string') return;
       email = v.trim().toLowerCase();
       if(!EMAIL_RE.test(email)){ toast('Enter a valid email address'); return; }
