@@ -38,6 +38,17 @@
         "content.js"
       ],
       "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "*://www.youtube.com/*",
+        "*://youtube.com/*",
+        "*://m.youtube.com/*"
+      ],
+      "js": [
+        "shorts.js"
+      ],
+      "run_at": "document_idle"
     }
   ]
 }

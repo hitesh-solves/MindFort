@@ -62,9 +62,24 @@ function ancestorToHide(a) {
   return a.closest('.g, li.b_algo, .result, .b_algo, [data-sokoban-container]') || a.closest('div') || a;
 }
 
+function hideMediaTabs() {
+  // 'media' toggle: hide Images/Videos search tabs on Google & Bing.
+  // Text search itself is untouched.
+  const sels = [
+    'a[href*="tbm=isch"]',   // Google Images
+    'a[href*="tbm=vid"]',    // Google Videos
+    'a[href*="bing.com/images"]', 'a[href*="bing.com/videos"]'
+  ];
+  sels.forEach(sel => document.querySelectorAll(sel).forEach(a => {
+    const tab = a.closest('[role="tab"], li, div') || a;
+    tab.style.display = 'none';
+  }));
+}
+
 async function filter() {
   const payload = await loadRules();
   if (!payload || !payload.ruleDetails) return;
+  if (payload.toggles && payload.toggles.media === true) hideMediaTabs();
   let hidden = 0;
   for (const a of resultLinks()) {
     let target = a.href;
