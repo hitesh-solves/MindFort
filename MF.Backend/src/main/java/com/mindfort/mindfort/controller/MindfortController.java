@@ -337,6 +337,13 @@ public class MindfortController {
                 .replace("\"", "&quot;").replace("'", "&#39;");
     }
 
+    @PostMapping("/accountability/invite/respond-public")
+    public Map<String, Object> respondEmailInvitePublic(@RequestBody Map<String, Object> body) {
+        String token = body.get("token") == null ? null : String.valueOf(body.get("token"));
+        boolean accept = Boolean.parseBoolean(String.valueOf(body.get("accept")));
+        return service.respondEmailInvitePublic(token, accept);
+    }
+
     @PostMapping("/accountability/invite/respond")
     public Map<String, Object> respondEmailInvite(Authentication auth, @RequestBody Map<String, Object> body) {
         String token = body.get("token") == null ? null : String.valueOf(body.get("token"));

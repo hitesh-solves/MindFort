@@ -83,7 +83,7 @@ public class SecurityConfig {
                     "/api/health", "/api/auth/signup", "/api/auth/login",
                     "/api/auth/otp-policy", "/api/auth/forgot-password", "/api/auth/reset-password",
                     "/api/accountability/approve/info", "/api/accountability/approve",
-                    "/api/accountability/invite/info",
+                    "/api/accountability/invite/info", "/api/accountability/invite/respond-public",
                     "/api/accountability/invite/action",
                     "/api/device/pair/redeem"
                 ).permitAll()

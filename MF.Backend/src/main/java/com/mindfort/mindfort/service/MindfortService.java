@@ -191,6 +191,18 @@ public class MindfortService {
         prefs.setUser(user);
         prefsRepo.save(prefs);
 
+        // Connect any accountability invitations this email already accepted
+        // anonymously via the emailed token link (same partner wiring as
+        // decideEmailInvite, deferred until the account exists).
+        for (EmailInvitation inv : emailInviteRepo
+                .findByInviteeEmailIgnoreCaseOrderByCreatedAtDesc(email)) {
+            if (inv.getStatus() == EmailInvitation.Status.ACCEPTED
+                    && !inv.getInviter().getId().equals(user.getId())) {
+                configurePartner(user, inv.getInviter().getEmail());
+                configurePartner(inv.getInviter(), user.getEmail());
+            }
+        }
+
         String otp = issueOtp(email, false);
         boolean mailed = emailService.sendOtpEmail(email, otp);
         String token = createSession(user);

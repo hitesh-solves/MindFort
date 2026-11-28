@@ -956,7 +956,15 @@
       }
       renderAccount();
       toast(signup ? 'Account created' : 'Logged in');
-      if(!signup && r.verificationRequired) toast('Logged in. Your email is unverified — use Verify email.');
+      if(!signup && r.verificationRequired){
+        // unverified account: send OTP automatically, then show the verify panel
+        try{
+          const sr = await MFAuth.sendOtp();
+          await showOtpPanel('login', sr.sent === false ? '' : 'Enter the verification code sent to your email.', sr);
+          if(sr.sent === false) setMsg('otpErr', 'Verification email could not be sent. Use Resend OTP to try again.');
+          return;
+        }catch(e2){ toast(e2.message || 'Could not send verification email.'); }
+      }
       if(pendingAuth){
         const next = pendingAuth;
         pendingAuth = null;
@@ -980,22 +988,24 @@
       const ok = await ask({title:'Accountability invitation', cancel:false, ok:'Review',
         body: info.inviterEmail + ' invited ' + info.inviteeEmail + ' to be an accountability partner in MindFort.\n\nAccept or decline inside MindFort — opening this link alone does not approve anything.'});
       if(ok === null) return;
+      const authed = !!MFAuth.current();
       const accept = await ask({title:'Respond to invitation', ok:'Accept', cancelText:'Decline',
         body:'Accept the accountability partner invitation from ' + info.inviterEmail + '?'});
       try{
-        const res = await MFAuth.request('/accountability/invite/respond','POST',{token, accept: accept !== null});
+        let res;
+        if(authed){
+          res = await MFAuth.request('/accountability/invite/respond','POST',{token, accept: accept !== null});
+        }else{
+          const r = await fetch('/api/accountability/invite/respond-public', {method:'POST',
+            headers:{'Content-Type':'application/json'}, body: JSON.stringify({token, accept: accept !== null})});
+          res = await r.json();
+          if(!r.ok) throw new Error(res.error || 'Could not record your response.');
+        }
         toast(accept !== null ? 'Invitation accepted — you are now connected.' : 'Invitation declined.');
-        loadFriends();
+        if(authed) loadFriends();
       }catch(e){ toast(e.message); }
     };
-    if(user){ proceed(); }
-    else {
-      pendingAuth = { action: proceed };
-      authMode = 'signup';
-      setMsg('authOk', 'Create an account or log in with ' + info.inviteeEmail + ' to respond to this invitation.');
-      renderAccount();
-      location.hash = '#account';
-    }
+    proceed(); // anonymous accept/reject via secure token — no account needed
   }
 
   function init(){

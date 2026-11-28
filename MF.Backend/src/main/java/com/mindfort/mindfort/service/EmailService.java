@@ -122,8 +122,18 @@ public class EmailService {
         } catch (Exception ex) {
             SmtpStatus status = SmtpFailureClassifier.classify(ex);
             smtpDiagnosticService.recordDelivery(status, ex);
-            // Raw exception text can contain sender details or server responses; never log it.
-            log.warn("[MindFort Mail] {} delivery failed: {}", purpose, status);
+            // Log the exception CLASS CHAIN only (never messages — they can
+            // contain credentials/server responses). This reveals the real
+            // failure stage without exposing secrets.
+            StringBuilder chain = new StringBuilder();
+            Throwable t = ex;
+            int depth = 0;
+            while (t != null && depth++ < 8) {
+                if (chain.length() > 0) chain.append(" <- ");
+                chain.append(t.getClass().getSimpleName());
+                t = t.getCause();
+            }
+            log.warn("[MindFort Mail] {} delivery failed: {} | chain: {}", purpose, status, chain);
             return false;
         }
     }
