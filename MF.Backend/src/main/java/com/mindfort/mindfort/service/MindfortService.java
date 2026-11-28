@@ -1717,6 +1717,15 @@ public class MindfortService {
         // Registered invitees keep the existing FriendInvitation path (they can
         // also accept via the emailed token link — both lead to the same state).
         Optional<AppUser> existing = userRepo.findByEmail(email);
+        List<EmailInvitation.Status> activeEmail = List.of(
+                EmailInvitation.Status.PENDING, EmailInvitation.Status.ACCEPTED);
+        // Cross-store dedupe: an active email invitation already covers this
+        // address regardless of registration state.
+        if (emailInviteRepo.existsByInviterIdAndInviteeEmailIgnoreCaseAndStatusIn(
+                inviter.getId(), email, activeEmail)) {
+            throw new ApiException(HttpStatus.CONFLICT,
+                    "An invitation or connection with this person already exists.");
+        }
         if (existing.isPresent()) {
             AppUser invitee = existing.get();
             String a = inviter.getId(), b = invitee.getId();
@@ -1742,13 +1751,6 @@ public class MindfortService {
 
         // Unregistered email: secure token invitation; they accept inside MindFort
         // after signing up — the link alone never approves anything.
-        List<EmailInvitation.Status> activeEmail = List.of(
-                EmailInvitation.Status.PENDING, EmailInvitation.Status.ACCEPTED);
-        if (emailInviteRepo.existsByInviterIdAndInviteeEmailIgnoreCaseAndStatusIn(
-                inviter.getId(), email, activeEmail)) {
-            throw new ApiException(HttpStatus.CONFLICT,
-                    "An invitation or connection with this person already exists.");
-        }
         byte[] raw = new byte[32];
         random.nextBytes(raw);
         String token = Base64.getUrlEncoder().withoutPadding().encodeToString(raw);
@@ -1892,6 +1894,18 @@ public class MindfortService {
         List<Map<String, Object>> sent = new ArrayList<>();
         for (EmailInvitation inv : emailInviteRepo.findByInviterIdOrderByCreatedAtDesc(user.getId())) {
             if (inv.getStatus() == EmailInvitation.Status.REVOKED) continue;
+            // hide invites already covered by an active friend relationship so
+            // the same email never appears as both Connected and Pending
+            Optional<AppUser> other = userRepo.findByEmail(inv.getInviteeEmail());
+            if (other.isPresent()) {
+                String a = user.getId(), b = other.get().getId();
+                List<FriendInvitation.Status> activeF = List.of(
+                        FriendInvitation.Status.PENDING, FriendInvitation.Status.ACCEPTED);
+                if (friendRepo.existsByInviterIdAndInviteeIdAndStatusIn(a, b, activeF)
+                        || friendRepo.existsByInviterIdAndInviteeIdAndStatusIn(b, a, activeF)) {
+                    continue;
+                }
+            }
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("id", inv.getId());
             m.put("email", inv.getInviteeEmail());
@@ -1913,6 +1927,58 @@ public class MindfortService {
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("sent", sent);
         res.put("received", received);
+        return res;
+    }
+
+    /** Dev-only cleanup: remove the caller's invitations/relationships that
+        involve a given email. Disabled unless mindfort.dev-cleanup-enabled=true. */
+    @Value("${mindfort.dev-cleanup-enabled:false}")
+    private boolean devCleanupEnabled = false;
+
+    @Transactional
+    public Map<String, Object> devCleanupInvites(AppUser user, String rawEmail) {
+        if (!devCleanupEnabled) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "Not found.");
+        }
+        String email = normalizeEmail(rawEmail);
+        int removed = 0;
+        for (EmailInvitation inv : emailInviteRepo.findByInviterIdOrderByCreatedAtDesc(user.getId())) {
+            if (inv.getInviteeEmail().equalsIgnoreCase(email)) {
+                emailInviteRepo.delete(inv);
+                removed++;
+            }
+        }
+        for (EmailInvitation inv : emailInviteRepo.findByInviteeEmailIgnoreCaseOrderByCreatedAtDesc(email)) {
+            if (inv.getInviter().getId().equals(user.getId())) {
+                emailInviteRepo.delete(inv);
+                removed++;
+            }
+        }
+        // friend relationships where the OTHER party has this email
+        Optional<AppUser> other = userRepo.findByEmail(email);
+        if (other.isPresent()) {
+            String a = user.getId(), b = other.get().getId();
+            for (FriendInvitation inv : friendRepo.findByStatus(FriendInvitation.Status.PENDING)) {
+                boolean party = (inv.getInviter().getId().equals(a) && inv.getInvitee().getId().equals(b))
+                        || (inv.getInvitee().getId().equals(a) && inv.getInviter().getId().equals(b));
+                if (party) { friendRepo.delete(inv); removed++; }
+            }
+            for (FriendInvitation inv : friendRepo.findByStatus(FriendInvitation.Status.ACCEPTED)) {
+                boolean party = (inv.getInviter().getId().equals(a) && inv.getInvitee().getId().equals(b))
+                        || (inv.getInvitee().getId().equals(a) && inv.getInviter().getId().equals(b));
+                if (party) { friendRepo.delete(inv); removed++; }
+            }
+            // clear partnerEmail if it points at this address
+            prefsRepo.findById(user.getId()).ifPresent(p -> {
+                if (email.equalsIgnoreCase(p.getPartnerEmail())) {
+                    p.setPartnerEmail("");
+                    if ("friend".equals(p.getPartnerMode())) p.setPartnerMode("");
+                    prefsRepo.save(p);
+                }
+            });
+        }
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("removed", removed);
         return res;
     }
 
@@ -2014,6 +2080,16 @@ public class MindfortService {
         } else {
             friendRepo.delete(inv);
         }
+        // if the removed friend was the configured accountability partner,
+        // clear partnerEmail so no stale partner reference remains
+        AppUser other = inv.getInviter().getId().equals(user.getId()) ? inv.getInvitee() : inv.getInviter();
+        prefsRepo.findById(user.getId()).ifPresent(p -> {
+            if (other.getEmail() != null && other.getEmail().equalsIgnoreCase(p.getPartnerEmail())) {
+                p.setPartnerEmail("");
+                if ("friend".equals(p.getPartnerMode())) p.setPartnerMode("");
+                prefsRepo.save(p);
+            }
+        });
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("removed", true);
         return res;

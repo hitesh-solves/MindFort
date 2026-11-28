@@ -292,6 +292,12 @@ public class MindfortController {
         return service.revokeEmailInvite(requireUser(auth), id);
     }
 
+    @DeleteMapping("/dev/invite-cleanup")
+    public Map<String, Object> devCleanupInvites(Authentication auth,
+            @RequestParam String email) {
+        return service.devCleanupInvites(requireUser(auth), email);
+    }
+
     @DeleteMapping("/accountability/friends/{id}")
     public Map<String, Object> removeFriend(Authentication auth, @PathVariable String id) {
         return service.removeFriend(requireUser(auth), id);
