@@ -26,15 +26,37 @@ async function fetchRules(cfg) {
 async function rebuildRules(payload, source) {
   const dnr = payload.dnrRules !== undefined ? payload.dnrRules : buildDnrRules(payload);
   const existing = await chrome.declarativeNetRequest.getDynamicRules();
-  await chrome.declarativeNetRequest.updateDynamicRules({
-    removeRuleIds: existing.map(r => r.id),
-    addRules: dnr
-  });
+  try {
+    await chrome.declarativeNetRequest.updateDynamicRules({
+      removeRuleIds: existing.map(r => r.id),
+      addRules: dnr
+    });
+  } catch (dnrErr) {
+    // A rejected DNR batch means ZERO new rules installed and stale rules may
+    // still be enforcing an old config. Fail open (clear everything) and
+    // record the verbatim Chrome error so it is visible in the popup.
+    try {
+      const cur = await chrome.declarativeNetRequest.getDynamicRules();
+      if (cur.length) await chrome.declarativeNetRequest.updateDynamicRules({ removeRuleIds: cur.map(r => r.id) });
+    } catch (e2) { /* ignore */ }
+    const msg = String(dnrErr && dnrErr.message || dnrErr);
+    const cur2 = (await chrome.storage.local.get(STATE_KEY))[STATE_KEY] || {};
+    await chrome.storage.local.set({ [STATE_KEY]: { ...cur2, lastSyncOk: false,
+      lastError: 'dnr_rejected: ' + msg, lastAttemptAt: Date.now(),
+      rulesReceived: (payload.ruleDetails || []).length,
+      rulesGenerated: dnr.length, rulesInstalled: 0 } });
+    return { ok: false, error: msg };
+  }
+  // verify what Chrome actually installed — do not claim success on faith
+  const installed = await chrome.declarativeNetRequest.getDynamicRules();
   await chrome.storage.local.set({ mf_rules_payload: payload });
   const state = {
     lastSyncAt: Date.now(),
     lastSyncOk: true,
     ruleCount: dnr.length,
+    installedCount: installed.length,
+    rulesReceived: (payload.ruleDetails || []).length,
+    rulesGenerated: dnr.length,
     version: payload.version || null,
     source
   };

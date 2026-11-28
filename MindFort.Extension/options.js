@@ -10,7 +10,9 @@ function show(t, ok){ st.textContent = t; st.style.color = ok === false ? '#c039
 })();
 function renderState(s){
   if(!s){ show('Not synced yet.', null); return; }
-  show(`Last sync: ${s.lastSyncOk ? 'OK' : 'FAILED'} · ${s.ruleCount||0} rules · ${s.lastSyncAt ? new Date(s.lastSyncAt).toLocaleString() : 'never'}${s.lastError ? '\nError: '+s.lastError : ''}`, s.lastSyncOk);
+  const inst = s.installedCount != null ? ` · ${s.installedCount} installed in Chrome` : '';
+  const diag = (s.rulesReceived != null) ? `\nConfig: ${s.rulesReceived} rules received → ${s.rulesGenerated||0} generated${inst}${s.version != null ? ' · v'+s.version : ''}` : '';
+  show(`Last sync: ${s.lastSyncOk ? 'OK' : 'FAILED'} · ${s.ruleCount||0} rules${inst} · ${s.lastSyncAt ? new Date(s.lastSyncAt).toLocaleString() : 'never'}${s.lastError ? '\nError: '+s.lastError : ''}${diag}`, s.lastSyncOk);
 }
 function validApiBase(v){
   try { const u = new URL(v); return /^https?:$/.test(u.protocol); } catch(e){ return false; }
