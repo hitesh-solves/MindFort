@@ -75,6 +75,7 @@ public class MindfortService {
     private final FocusSessionRepository focusRepo;
     private final FriendInvitationRepository friendRepo;
     private final ApprovalRequestRepository approvalRepo;
+    private final EmailInvitationRepository emailInviteRepo;
     private final PasswordEncoder passwordEncoder;
     private final EmailService emailService;
     private final ExternalListService externalListService;
@@ -139,6 +140,7 @@ public class MindfortService {
             FocusSessionRepository focusRepo,
             FriendInvitationRepository friendRepo,
             ApprovalRequestRepository approvalRepo,
+            EmailInvitationRepository emailInviteRepo,
             PasswordEncoder passwordEncoder,
             EmailService emailService,
             ExternalListService externalListService,
@@ -154,6 +156,7 @@ public class MindfortService {
         this.focusRepo = focusRepo;
         this.friendRepo = friendRepo;
         this.approvalRepo = approvalRepo;
+        this.emailInviteRepo = emailInviteRepo;
         this.passwordEncoder = passwordEncoder;
         this.emailService = emailService;
         this.externalListService = externalListService;
@@ -441,6 +444,7 @@ public class MindfortService {
         ruleRepo.deleteByUserId(uid);
         friendRepo.deleteByInviterIdOrInviteeId(uid, uid);
         approvalRepo.deleteByRequesterIdOrApproverId(uid, uid);
+        emailInviteRepo.deleteByInviterId(uid);
         prefsRepo.findById(uid).ifPresent(prefsRepo::delete);
         sessionRepo.flush();
         userRepo.deleteById(uid);
@@ -1709,36 +1713,223 @@ public class MindfortService {
         if (email.equalsIgnoreCase(inviter.getEmail())) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "You cannot invite yourself.");
         }
-        AppUser invitee = userRepo.findByEmail(email)
-                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND,
-                        "No MindFort account exists for that email. Ask them to sign up first."));
 
-        String a = inviter.getId(), b = invitee.getId();
-        List<FriendInvitation.Status> active = List.of(
-                FriendInvitation.Status.PENDING, FriendInvitation.Status.ACCEPTED);
-        if (friendRepo.existsByInviterIdAndInviteeIdAndStatusIn(a, b, active)
-                || friendRepo.existsByInviterIdAndInviteeIdAndStatusIn(b, a, active)) {
+        // Registered invitees keep the existing FriendInvitation path (they can
+        // also accept via the emailed token link — both lead to the same state).
+        Optional<AppUser> existing = userRepo.findByEmail(email);
+        if (existing.isPresent()) {
+            AppUser invitee = existing.get();
+            String a = inviter.getId(), b = invitee.getId();
+            List<FriendInvitation.Status> active = List.of(
+                    FriendInvitation.Status.PENDING, FriendInvitation.Status.ACCEPTED);
+            if (friendRepo.existsByInviterIdAndInviteeIdAndStatusIn(a, b, active)
+                    || friendRepo.existsByInviterIdAndInviteeIdAndStatusIn(b, a, active)) {
+                throw new ApiException(HttpStatus.CONFLICT,
+                        "An invitation or connection with this person already exists.");
+            }
+            FriendInvitation inv = new FriendInvitation();
+            inv.setInviter(inviter);
+            inv.setInvitee(invitee);
+            inv.setStatus(FriendInvitation.Status.PENDING);
+            friendRepo.save(inv);
+            try { emailService.sendFriendInviteEmail(email, inviter.getEmail(), null); } catch (Exception ignored) { }
+            Map<String, Object> res = new LinkedHashMap<>();
+            res.put("invited", true);
+            res.put("email", email);
+            res.put("message", "Invitation sent to " + email + ". They can accept it from their dashboard.");
+            return res;
+        }
+
+        // Unregistered email: secure token invitation; they accept inside MindFort
+        // after signing up — the link alone never approves anything.
+        List<EmailInvitation.Status> activeEmail = List.of(
+                EmailInvitation.Status.PENDING, EmailInvitation.Status.ACCEPTED);
+        if (emailInviteRepo.existsByInviterIdAndInviteeEmailIgnoreCaseAndStatusIn(
+                inviter.getId(), email, activeEmail)) {
             throw new ApiException(HttpStatus.CONFLICT,
                     "An invitation or connection with this person already exists.");
         }
-        // A pending invite in the opposite direction can simply be accepted by re-inviting? No —
-        // block duplicates both ways; the invitee can accept the existing pending invite instead.
-
-        FriendInvitation inv = new FriendInvitation();
+        byte[] raw = new byte[32];
+        random.nextBytes(raw);
+        String token = Base64.getUrlEncoder().withoutPadding().encodeToString(raw);
+        EmailInvitation inv = new EmailInvitation();
         inv.setInviter(inviter);
-        inv.setInvitee(invitee);
-        inv.setStatus(FriendInvitation.Status.PENDING);
-        friendRepo.save(inv);
+        inv.setInviteeEmail(email);
+        inv.setTokenHash(hashResetToken(token));
+        inv.setTokenExpiresAt(Instant.now().plus(7, ChronoUnit.DAYS));
+        emailInviteRepo.save(inv);
 
-        // Best-effort email notification; failure does not roll back the invitation.
-        try {
-            emailService.sendFriendInviteEmail(email, inviter.getEmail());
-        } catch (Exception ignored) { }
+        String link = publicBaseUrl.replaceAll("/+$", "") + "/#invite/" + token;
+        try { emailService.sendFriendInviteEmail(email, inviter.getEmail(), link); } catch (Exception ignored) { }
 
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("invited", true);
         res.put("email", email);
-        res.put("message", "Invitation sent to " + email + ". They can accept it from their dashboard.");
+        res.put("message", "Invitation sent to " + email + ". They can accept it after signing up.");
+        return res;
+    }
+
+    /** Public invite details for the emailed token link. Never mutates state. */
+    @Transactional(readOnly = true)
+    public Map<String, Object> emailInviteInfo(String rawToken) {
+        EmailInvitation inv = findEmailInvite(rawToken);
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("inviterEmail", inv.getInviter().getEmail());
+        res.put("inviteeEmail", inv.getInviteeEmail());
+        res.put("status", inv.getStatus().name().toLowerCase());
+        res.put("expired", !inv.getTokenExpiresAt().isAfter(Instant.now()));
+        return res;
+    }
+
+    /** Authenticated accept/reject of an email invitation. Token identifies the
+        invite; the caller's account email must match the invited address. */
+    @Transactional
+    public Map<String, Object> respondEmailInvite(AppUser user, String rawToken, boolean accept) {
+        EmailInvitation inv = findEmailInvite(rawToken);
+        if (!inv.getInviteeEmail().equalsIgnoreCase(user.getEmail())) {
+            throw new ApiException(HttpStatus.FORBIDDEN,
+                    "This invitation was sent to a different email address.");
+        }
+        if (inv.getInviter().getId().equals(user.getId())) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "You cannot respond to your own invitation.");
+        }
+        if (inv.getStatus() != EmailInvitation.Status.PENDING) {
+            throw new ApiException(HttpStatus.CONFLICT, "This invitation has already been answered.");
+        }
+        inv.setStatus(accept ? EmailInvitation.Status.ACCEPTED : EmailInvitation.Status.REJECTED);
+        inv.setRespondedAt(Instant.now());
+        emailInviteRepo.save(inv);
+
+        if (accept) {
+            // materialize the friendship record used by the rest of the app
+            List<FriendInvitation.Status> active = List.of(
+                    FriendInvitation.Status.PENDING, FriendInvitation.Status.ACCEPTED);
+            String a = inv.getInviter().getId(), b = user.getId();
+            boolean dup = friendRepo.existsByInviterIdAndInviteeIdAndStatusIn(a, b, active)
+                    || friendRepo.existsByInviterIdAndInviteeIdAndStatusIn(b, a, active);
+            if (!dup) {
+                FriendInvitation f = new FriendInvitation();
+                f.setInviter(inv.getInviter());
+                f.setInvitee(user);
+                f.setStatus(FriendInvitation.Status.ACCEPTED);
+                f.setRespondedAt(Instant.now());
+                friendRepo.save(f);
+            }
+        }
+        try {
+            emailService.sendInviteDecisionEmail(inv.getInviter().getEmail(),
+                    inv.getInviteeEmail(), accept);
+        } catch (Exception ignored) { }
+
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("accepted", accept);
+        res.put("inviterEmail", inv.getInviter().getEmail());
+        return res;
+    }
+
+    /** Dashboard accept/reject for a signed-in user whose email matches the
+        invited address (no token needed — identity is the logged-in account). */
+    @Transactional
+    public Map<String, Object> respondEmailInviteById(AppUser user, String id, boolean accept) {
+        EmailInvitation inv = emailInviteRepo.findById(id)
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Invitation not found."));
+        if (!inv.getInviteeEmail().equalsIgnoreCase(user.getEmail())) {
+            throw new ApiException(HttpStatus.FORBIDDEN,
+                    "This invitation was sent to a different email address.");
+        }
+        if (inv.getStatus() != EmailInvitation.Status.PENDING
+                || !inv.getTokenExpiresAt().isAfter(Instant.now())) {
+            throw new ApiException(HttpStatus.GONE, "This invitation is no longer valid.");
+        }
+        inv.setStatus(accept ? EmailInvitation.Status.ACCEPTED : EmailInvitation.Status.REJECTED);
+        inv.setRespondedAt(Instant.now());
+        emailInviteRepo.save(inv);
+        if (accept) {
+            List<FriendInvitation.Status> active = List.of(
+                    FriendInvitation.Status.PENDING, FriendInvitation.Status.ACCEPTED);
+            String a = inv.getInviter().getId(), b = user.getId();
+            boolean dup = friendRepo.existsByInviterIdAndInviteeIdAndStatusIn(a, b, active)
+                    || friendRepo.existsByInviterIdAndInviteeIdAndStatusIn(b, a, active);
+            if (!dup) {
+                FriendInvitation f = new FriendInvitation();
+                f.setInviter(inv.getInviter());
+                f.setInvitee(user);
+                f.setStatus(FriendInvitation.Status.ACCEPTED);
+                f.setRespondedAt(Instant.now());
+                friendRepo.save(f);
+            }
+        }
+        try {
+            emailService.sendInviteDecisionEmail(inv.getInviter().getEmail(),
+                    inv.getInviteeEmail(), accept);
+        } catch (Exception ignored) { }
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("accepted", accept);
+        res.put("inviterEmail", inv.getInviter().getEmail());
+        return res;
+    }
+
+    private EmailInvitation findEmailInvite(String rawToken) {
+        String t = rawToken == null ? "" : rawToken.trim();
+        if (t.isEmpty() || t.length() > 200) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid invitation link.");
+        }
+        EmailInvitation inv = emailInviteRepo.findByTokenHash(hashResetToken(t))
+                .orElseThrow(() -> new ApiException(HttpStatus.GONE,
+                        "Invitation link is invalid or has expired."));
+        if (inv.getStatus() != EmailInvitation.Status.PENDING
+                || inv.getTokenExpiresAt() == null
+                || !inv.getTokenExpiresAt().isAfter(Instant.now())) {
+            throw new ApiException(HttpStatus.GONE,
+                    "This invitation is no longer valid (answered or expired).");
+        }
+        return inv;
+    }
+
+    /** Sent/received email invitations for the friends UI status display. */
+    @Transactional(readOnly = true)
+    public Map<String, Object> listEmailInvites(AppUser user) {
+        List<Map<String, Object>> sent = new ArrayList<>();
+        for (EmailInvitation inv : emailInviteRepo.findByInviterIdOrderByCreatedAtDesc(user.getId())) {
+            if (inv.getStatus() == EmailInvitation.Status.REVOKED) continue;
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("id", inv.getId());
+            m.put("email", inv.getInviteeEmail());
+            m.put("status", inv.getStatus().name().toLowerCase());
+            m.put("createdAt", inv.getCreatedAt().toString());
+            sent.add(m);
+        }
+        List<Map<String, Object>> received = new ArrayList<>();
+        for (EmailInvitation inv : emailInviteRepo
+                .findByInviteeEmailIgnoreCaseOrderByCreatedAtDesc(user.getEmail())) {
+            if (inv.getStatus() != EmailInvitation.Status.PENDING) continue;
+            if (!inv.getTokenExpiresAt().isAfter(Instant.now())) continue;
+            Map<String, Object> m = new LinkedHashMap<>();
+            m.put("id", inv.getId());
+            m.put("fromEmail", inv.getInviter().getEmail());
+            m.put("createdAt", inv.getCreatedAt().toString());
+            received.add(m);
+        }
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("sent", sent);
+        res.put("received", received);
+        return res;
+    }
+
+    @Transactional
+    public Map<String, Object> revokeEmailInvite(AppUser user, String id) {
+        EmailInvitation inv = emailInviteRepo.findById(id)
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Invitation not found."));
+        if (!inv.getInviter().getId().equals(user.getId())) {
+            throw new ApiException(HttpStatus.FORBIDDEN, "Not your invitation.");
+        }
+        if (inv.getStatus() == EmailInvitation.Status.PENDING) {
+            inv.setStatus(EmailInvitation.Status.REVOKED);
+            inv.setRespondedAt(Instant.now());
+            emailInviteRepo.save(inv);
+        }
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("revoked", true);
         return res;
     }
 

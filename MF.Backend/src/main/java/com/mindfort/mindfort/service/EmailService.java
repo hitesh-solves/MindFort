@@ -62,11 +62,25 @@ public class EmailService {
                 "MindFort approval request from " + requesterEmail, text);
     }
 
-    public boolean sendFriendInviteEmail(String inviteeEmail, String inviterEmail) {
-        String text = inviterEmail + " invited you to connect as an accountability partner in MindFort.\n\n"
-                + "Open your MindFort dashboard to accept or decline the invitation.";
+    public boolean sendFriendInviteEmail(String inviteeEmail, String inviterEmail, String link) {
+        String text = inviterEmail + " invited you to connect as an accountability partner in MindFort.\n\n";
+        if (link != null && !link.isBlank()) {
+            text += "Open this link to review and accept or decline the invitation:\n" + link + "\n\n"
+                    + "If you do not have a MindFort account yet, you can create one first — "
+                    + "the invitation will be waiting for you. The link expires in 7 days.";
+        } else {
+            text += "Open your MindFort dashboard to accept or decline the invitation.";
+        }
         return sendMime("friend invitation email", inviteeEmail,
                 "MindFort friend invitation from " + inviterEmail, text);
+    }
+
+    public boolean sendInviteDecisionEmail(String inviterEmail, String inviteeEmail, boolean accepted) {
+        String text = inviteeEmail + (accepted
+                ? " accepted your MindFort accountability partner invitation. You are now connected."
+                : " declined your MindFort accountability partner invitation.");
+        return sendMime("friend invitation decision email", inviterEmail,
+                "MindFort invitation " + (accepted ? "accepted" : "declined"), text);
     }
 
     public boolean sendApprovalRequestEmail(String approverEmail, String requesterEmail,

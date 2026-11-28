@@ -263,6 +263,35 @@ public class MindfortController {
         return service.respondToInvitation(requireUser(auth), id, false);
     }
 
+    @GetMapping("/accountability/invite/info")
+    public Map<String, Object> emailInviteInfo(@RequestParam String token) {
+        return service.emailInviteInfo(token);
+    }
+
+    @PostMapping("/accountability/invite/respond")
+    public Map<String, Object> respondEmailInvite(Authentication auth, @RequestBody Map<String, Object> body) {
+        String token = body.get("token") == null ? null : String.valueOf(body.get("token"));
+        boolean accept = Boolean.parseBoolean(String.valueOf(body.get("accept")));
+        return service.respondEmailInvite(requireUser(auth), token, accept);
+    }
+
+    @GetMapping("/accountability/invites")
+    public Map<String, Object> listEmailInvites(Authentication auth) {
+        return service.listEmailInvites(requireUser(auth));
+    }
+
+    @PostMapping("/accountability/invites/{id}/respond")
+    public Map<String, Object> respondEmailInviteById(Authentication auth,
+            @PathVariable String id, @RequestBody Map<String, Object> body) {
+        boolean accept = Boolean.parseBoolean(String.valueOf(body.get("accept")));
+        return service.respondEmailInviteById(requireUser(auth), id, accept);
+    }
+
+    @DeleteMapping("/accountability/invites/{id}")
+    public Map<String, Object> revokeEmailInvite(Authentication auth, @PathVariable String id) {
+        return service.revokeEmailInvite(requireUser(auth), id);
+    }
+
     @DeleteMapping("/accountability/friends/{id}")
     public Map<String, Object> removeFriend(Authentication auth, @PathVariable String id) {
         return service.removeFriend(requireUser(auth), id);

@@ -1,0 +1,69 @@
+package com.mindfort.mindfort.entity;
+
+import jakarta.persistence.*;
+import java.time.Instant;
+
+/**
+ * Email-based accountability invitation. Unlike FriendInvitation (which links
+ * two existing AppUser rows), this supports inviting any email address —
+ * including people who do not have a MindFort account yet. Acceptance happens
+ * inside MindFort via a secure single-use token; the email link alone never
+ * approves anything.
+ */
+@Entity
+@Table(name = "email_invitations")
+public class EmailInvitation {
+
+    public enum Status { PENDING, ACCEPTED, REJECTED, REVOKED }
+
+    @Id
+    @Column(length = 48)
+    private String id;
+
+    @ManyToOne(fetch = FetchType.LAZY)
+    @JoinColumn(name = "inviter_id", nullable = false)
+    private AppUser inviter;
+
+    @Column(nullable = false, length = 320)
+    private String inviteeEmail;
+
+    /** SHA-256 hex of the raw token sent in the email link. */
+    @Column(nullable = false, length = 64)
+    private String tokenHash;
+
+    @Column(nullable = false)
+    private Instant tokenExpiresAt;
+
+    @Enumerated(EnumType.STRING)
+    @Column(nullable = false, length = 16)
+    private Status status = Status.PENDING;
+
+    @Column(nullable = false)
+    private Instant createdAt;
+
+    @Column
+    private Instant respondedAt;
+
+    public String getId() { return id; }
+    public void setId(String id) { this.id = id; }
+    public AppUser getInviter() { return inviter; }
+    public void setInviter(AppUser inviter) { this.inviter = inviter; }
+    public String getInviteeEmail() { return inviteeEmail; }
+    public void setInviteeEmail(String inviteeEmail) { this.inviteeEmail = inviteeEmail; }
+    public String getTokenHash() { return tokenHash; }
+    public void setTokenHash(String tokenHash) { this.tokenHash = tokenHash; }
+    public Instant getTokenExpiresAt() { return tokenExpiresAt; }
+    public void setTokenExpiresAt(Instant tokenExpiresAt) { this.tokenExpiresAt = tokenExpiresAt; }
+    public Status getStatus() { return status; }
+    public void setStatus(Status status) { this.status = status; }
+    public Instant getCreatedAt() { return createdAt; }
+    public void setCreatedAt(Instant createdAt) { this.createdAt = createdAt; }
+    public Instant getRespondedAt() { return respondedAt; }
+    public void setRespondedAt(Instant respondedAt) { this.respondedAt = respondedAt; }
+
+    @PrePersist
+    void prePersist() {
+        if (id == null) id = java.util.UUID.randomUUID().toString();
+        if (createdAt == null) createdAt = Instant.now();
+    }
+}

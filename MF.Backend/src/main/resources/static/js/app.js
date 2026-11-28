@@ -289,7 +289,11 @@
   async function loadFriends(){
     const box = $('friendsBox'); if(!box) return;
     if(!(isApiAuthed() && state.partnerMode === 'friend')){ box.innerHTML=''; friendsData=null; return; }
-    try{ friendsData = await MFAuth.request('/accountability/friends', 'GET'); }
+    try{
+      friendsData = await MFAuth.request('/accountability/friends', 'GET');
+      try{ friendsData.emailInvites = await MFAuth.request('/accountability/invites', 'GET'); }
+      catch(e2){ friendsData.emailInvites = {sent:[],received:[]}; }
+    }
     catch(e){ box.innerHTML = '<div class="row"><small class="muted-t">Could not load friends: '+(e.message||'')+'</small></div>'; return; }
     renderFriends();
   }
@@ -303,9 +307,24 @@
       {t:'Decline',fn:async()=>{try{await MFAuth.request('/accountability/friends/'+f.id+'/reject','POST',{});loadFriends();}catch(e){toast(e.message)}}}]));
     (friendsData.friends||[]).forEach(f=>mk('Connected: '+f.email,'Accountability partner'+(f.direction==='sent'?' (you invited)':''),[
       {t:'Remove',fn:async()=>{if(!(await ask({title:'Remove friend',body:'Remove '+f.email+' from your accountability friends?',ok:'Remove'})))return;try{await MFAuth.request('/accountability/friends/'+f.id,'DELETE');toast('Removed');loadFriends();}catch(e){toast(e.message)}}}]));
+    const connectedEmails = new Set((friendsData.friends||[]).map(f => String(f.email).toLowerCase()));
+    // email-based invitations: status-driven UI (Pending / Approved / Rejected)
+    const ei = friendsData.emailInvites || {sent:[],received:[]};
+    (ei.received||[]).forEach(f=>mk('Invitation from '+f.fromEmail,'Accountability partner invitation — accept or decline.',[
+      {t:'Accept',fn:async()=>{try{await MFAuth.request('/accountability/invites/'+f.id+'/respond','POST',{accept:true});toast('Connected with '+f.fromEmail);loadFriends();}catch(e){toast(e.message)}}},
+      {t:'Decline',fn:async()=>{try{await MFAuth.request('/accountability/invites/'+f.id+'/respond','POST',{accept:false});loadFriends();}catch(e){toast(e.message)}}}]));
+    (ei.sent||[]).forEach(f=>{
+      const st = f.status === 'accepted' ? 'Approved' : f.status === 'rejected' ? 'Rejected' : 'Pending';
+      if(st === 'Approved' && connectedEmails.has(String(f.email).toLowerCase())) return; // shown under Connected
+      const sub = st === 'Pending' ? 'Invitation sent — waiting for '+f.email+' to respond.'
+        : st === 'Approved' ? 'Accepted by '+f.email+'.'
+        : 'Declined by '+f.email+'.';
+      const btns = st === 'Pending' ? [{t:'Revoke',fn:async()=>{try{await MFAuth.request('/accountability/invites/'+f.id,'DELETE');loadFriends();}catch(e){toast(e.message)}}}] : [];
+      mk(f.email+' · '+st, sub, btns);
+    });
     (friendsData.sent||[]).forEach(f=>mk('Invite pending: '+f.toEmail,'Waiting for them to accept.',[
       {t:'Revoke',fn:async()=>{try{await MFAuth.request('/accountability/friends/'+f.id,'DELETE');loadFriends();}catch(e){toast(e.message)}}}]));
-    const r=friendRow('<div class="label"><span><span class="name">Invite a friend</span><small>They must have a MindFort account</small></span></div>');
+    const r=friendRow('<div class="label"><span><span class="name">Invite a friend</span><small>Any email address — they can join even without an account</small></span></div>');
     const b=document.createElement('button');b.className='pill pill-outline';b.textContent='Invite';
     b.onclick=async()=>{const v=await ask({title:'Invite friend',body:'Enter their MindFort account email.',input:'friend@example.com',ok:'Send invite'});if(typeof v!=='string')return;try{const res=await MFAuth.request('/accountability/friends/invite','POST',{email:v.trim()});toast(res.message||'Invitation sent');loadFriends();}catch(e){toast(e.message)}};
     r.append(b);box.append(r);
@@ -943,6 +962,37 @@
     btn.disabled = false;
   }
 
+  /* ---------- Email invitation link flow (#invite/<token>) ---------- */
+  async function handleInviteLink(user){
+    const m = location.hash.match(/^#invite\/(\S+)/);
+    if(!m) return;
+    const token = m[1];
+    let info;
+    try{ info = await MFAuth.request('/accountability/invite/info?token='+encodeURIComponent(token), 'GET'); }
+    catch(e){ toast(e.message || 'Invalid or expired invitation link.'); return; }
+    if(info.status !== 'pending' || info.expired){ toast('This invitation is no longer valid.'); return; }
+    const proceed = async () => {
+      const ok = await ask({title:'Accountability invitation', cancel:false, ok:'Review',
+        body: info.inviterEmail + ' invited ' + info.inviteeEmail + ' to be an accountability partner in MindFort.\n\nAccept or decline inside MindFort — opening this link alone does not approve anything.'});
+      if(ok === null) return;
+      const accept = await ask({title:'Respond to invitation', ok:'Accept', cancelText:'Decline',
+        body:'Accept the accountability partner invitation from ' + info.inviterEmail + '?'});
+      try{
+        const res = await MFAuth.request('/accountability/invite/respond','POST',{token, accept: accept !== null});
+        toast(accept !== null ? 'Invitation accepted — you are now connected.' : 'Invitation declined.');
+        loadFriends();
+      }catch(e){ toast(e.message); }
+    };
+    if(user){ proceed(); }
+    else {
+      pendingAuth = { action: proceed };
+      authMode = 'signup';
+      setMsg('authOk', 'Create an account or log in with ' + info.inviteeEmail + ' to respond to this invitation.');
+      renderAccount();
+      location.hash = '#account';
+    }
+  }
+
   function init(){
     $('dlgBody').style.whiteSpace = 'pre-line';
     $('year').textContent = new Date().getFullYear();
@@ -1029,6 +1079,7 @@
     MFAuth.init().then(async u => {
       renderAccount();
       if(u) await syncFromServer();
+      handleInviteLink(u);
     });
     setInterval(() => { if(!dlg.open && Object.keys(state.pending.delay).length && !$('view-blocking').hidden) renderBlocking(); }, 60000);
   }
