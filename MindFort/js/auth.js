@@ -54,7 +54,7 @@
       const err = new Error(msg);
       err.status = res.status;
       if (res.status === 401 && !path.startsWith('/auth/')) {
-        drop(TOKEN); drop(USER); user = null;
+        drop(TOKEN); drop(USER); drop('mindfort.v2'); user = null;
       }
       throw err;
     }
@@ -159,20 +159,20 @@
     },
 
     async clearSession() {
-      if (API) { drop(TOKEN); drop(USER); }
+      if (API) { drop(TOKEN); drop(USER); drop('mindfort.v2'); }
       else drop(SESSION);
       user = null;
     },
 
     async logout() {
-      if (API) { try { await call('/auth/logout', 'POST'); } catch (e) {} drop(TOKEN); drop(USER); }
+      if (API) { try { await call('/auth/logout', 'POST'); } catch (e) {} drop(TOKEN); drop(USER); drop('mindfort.v2'); }
       else drop(SESSION);
       user = null;
     },
 
     async remove() {
       if (!user) return;
-      if (API) { await call('/auth/account', 'DELETE'); drop(TOKEN); drop(USER); }
+      if (API) { await call('/auth/account', 'DELETE'); drop(TOKEN); drop(USER); drop('mindfort.v2'); }
       else { const u = read(USERS) || {}; delete u[user.email]; write(USERS, u); drop(SESSION); }
       user = null;
     }

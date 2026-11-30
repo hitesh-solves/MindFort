@@ -18,8 +18,12 @@ import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
 import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 
+import java.net.URI;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 
 @Configuration
 public class SecurityConfig {
@@ -32,6 +36,9 @@ public class SecurityConfig {
     @Value("${mindfort.cors.allowed-origins:http://localhost:*,http://127.0.0.1:*,chrome-extension://*,moz-extension://*}")
     private String allowedOrigins;
 
+    @Value("${mindfort.public-base-url:http://localhost:8080}")
+    private String publicBaseUrl;
+
     public SecurityConfig(BearerTokenFilter bearerTokenFilter) {
         this.bearerTokenFilter = bearerTokenFilter;
     }
@@ -43,24 +50,47 @@ public class SecurityConfig {
 
     @Bean
     public CorsConfigurationSource corsConfigurationSource() {
-        List<String> origins = allowedOrigins == null ? List.of() : Arrays.stream(allowedOrigins.split(","))
+        List<String> configured = allowedOrigins == null ? List.of() : Arrays.stream(allowedOrigins.split(","))
                 .map(String::trim)
+                .map(s -> s.replaceAll("/+$", ""))
                 .filter(s -> !s.isEmpty())
                 .toList();
-        if (origins.stream().anyMatch(o -> "*".equals(o) || "**".equals(o))) {
+        if (configured.stream().anyMatch(o -> "*".equals(o) || "**".equals(o))) {
             throw new IllegalStateException("Wildcard CORS origins are not allowed.");
         }
-        if (origins.isEmpty()) {
-            origins = DEFAULT_CORS_ORIGINS;
+        Set<String> origins = new LinkedHashSet<>(configured.isEmpty() ? DEFAULT_CORS_ORIGINS : configured);
+        String publicOrigin = extractOrigin(publicBaseUrl);
+        if (publicOrigin != null) {
+            origins.add(publicOrigin);
         }
 
         CorsConfiguration config = new CorsConfiguration();
-        config.setAllowedOriginPatterns(origins);
+        config.setAllowedOriginPatterns(new ArrayList<>(origins));
         config.setAllowedMethods(List.of("GET", "POST", "PUT", "DELETE", "OPTIONS"));
-        config.setAllowedHeaders(List.of("Authorization", "Content-Type"));
+        config.setAllowedHeaders(List.of("Authorization", "Content-Type", "Accept", "Origin", "X-Requested-With", "Cache-Control"));
+        config.setMaxAge(3600L);
         UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
         source.registerCorsConfiguration("/api/**", config);
         return source;
+    }
+
+    private static String extractOrigin(String rawUrl) {
+        if (rawUrl == null || rawUrl.isBlank()) {
+            return null;
+        }
+        try {
+            URI uri = URI.create(rawUrl.trim());
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (scheme == null || host == null || (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))) {
+                return null;
+            }
+            int port = uri.getPort();
+            return port > 0 ? scheme.toLowerCase() + "://" + host.toLowerCase() + ":" + port
+                    : scheme.toLowerCase() + "://" + host.toLowerCase();
+        } catch (IllegalArgumentException ex) {
+            return null;
+        }
     }
 
     @Bean

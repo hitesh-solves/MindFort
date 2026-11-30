@@ -52,7 +52,15 @@ public class SmtpConfiguration {
     @PostConstruct
     void configureMailSender() {
         if (mailSender instanceof org.springframework.mail.javamail.JavaMailSenderImpl impl) {
-            if ("smtp.gmail.com".equalsIgnoreCase(host == null ? "" : host.trim())) {
+            String trimmedHost = getHost();
+            if (!trimmedHost.isEmpty()) {
+                impl.setHost(trimmedHost);
+            }
+            String trimmedUsername = getUsername();
+            if (!trimmedUsername.isEmpty()) {
+                impl.setUsername(trimmedUsername);
+            }
+            if ("smtp.gmail.com".equalsIgnoreCase(trimmedHost)) {
                 impl.setPassword(normalizedPassword());
             }
             java.util.Properties properties = impl.getJavaMailProperties();
@@ -69,6 +77,7 @@ public class SmtpConfiguration {
                 properties.setProperty("mail.smtp.starttls.enable", "false");
                 properties.setProperty("mail.smtp.starttls.required", "false");
             }
+            impl.setJavaMailProperties(properties);
         }
     }
 
@@ -112,7 +121,7 @@ public class SmtpConfiguration {
     }
 
     public String getHost() {
-        return host;
+        return host == null ? "" : host.trim();
     }
 
     public int getPort() {
@@ -120,18 +129,18 @@ public class SmtpConfiguration {
     }
 
     public String getUsername() {
-        return username;
+        return username == null ? "" : username.trim();
     }
 
     String getPassword() {
         // Gmail displays app passwords in groups; IntelliJ preserves pasted
         // separators, while Gmail SMTP expects the contiguous credential.
-        return "smtp.gmail.com".equalsIgnoreCase(host == null ? "" : host.trim())
+        return "smtp.gmail.com".equalsIgnoreCase(getHost())
                 ? normalizedPassword() : password;
     }
 
     public String getFrom() {
-        return from;
+        return from == null ? "" : from.trim();
     }
 
     public String getFromName() {

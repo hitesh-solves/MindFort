@@ -119,13 +119,18 @@ public class EmailService {
     }
 
     private boolean sendMime(String purpose, String toEmail, String subject, String text, String html) {
+        String recipient = toEmail == null ? "" : toEmail.trim();
+        if (recipient.isEmpty()) {
+            log.warn("[MindFort Mail] {} was not sent because recipient email is blank.", purpose);
+            return false;
+        }
         if (!isSmtpConfigured() || mailSender == null) {
             smtpDiagnosticService.recordDelivery(SmtpStatus.NOT_CONFIGURED);
             log.info("[MindFort Mail] {} was not sent because SMTP is not configured.", purpose);
             return false;
         }
         try {
-            MimeMessage message = buildMessage(toEmail, subject, text, html);
+            MimeMessage message = buildMessage(recipient, subject, text, html);
             mailSender.send(message);
             smtpDiagnosticService.recordDelivery(SmtpStatus.READY);
             return true;

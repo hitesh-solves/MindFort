@@ -64,7 +64,10 @@ public class MindfortService {
             // Telegram search is guarded by a narrow extension content script.
             // No Telegram host is a DNR category block: chats and conversations stay reachable.
             "tgsearch", List.of(),
-            "media", List.of("images.google.com", "bing.com/images")
+            "media", List.of(
+                    "images.google.com", "bing.com/images", "bing.com/videos",
+                    "images.search.yahoo.com", "video.search.yahoo.com"
+            )
     );
 
     private final AppUserRepository userRepo;
@@ -169,7 +172,6 @@ public class MindfortService {
 
     // ---------- Auth & OTP ----------
 
-    @Transactional
     public Map<String, Object> signup(String rawEmail, String password) {
         String email = normalizeEmail(rawEmail);
         validateEmail(email);
@@ -179,43 +181,52 @@ public class MindfortService {
         if (password.length() > MAX_PASSWORD_LENGTH) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Password must be at most 128 characters.");
         }
-        if (userRepo.existsByEmail(email)) {
+        if (userRepo.existsByEmailIgnoreCase(email)) {
             throw new ApiException(HttpStatus.CONFLICT, "An account with this email already exists.");
         }
 
-        AppUser user = new AppUser();
-        user.setEmail(email);
-        user.setPasswordHash(passwordEncoder.encode(password));
-        user.setEmailVerified(false);
-        user = userRepo.save(user);
+        final String encodedPassword = passwordEncoder.encode(password);
+        record SignupTxResult(AppUser user, String otp, String token) {}
+        SignupTxResult txResult = new TransactionTemplate(transactionManager).execute(status -> {
+            AppUser user = new AppUser();
+            user.setEmail(email);
+            user.setPasswordHash(encodedPassword);
+            user.setEmailVerified(false);
+            user = userRepo.save(user);
 
-        UserPreferences prefs = new UserPreferences();
-        prefs.setUser(user);
-        prefsRepo.save(prefs);
+            UserPreferences prefs = new UserPreferences();
+            prefs.setUser(user);
+            prefsRepo.save(prefs);
 
-        // Connect any accountability invitations this email already accepted
-        // anonymously via the emailed token link (same partner wiring as
-        // decideEmailInvite, deferred until the account exists).
-        for (EmailInvitation inv : emailInviteRepo
-                .findByInviteeEmailIgnoreCaseOrderByCreatedAtDesc(email)) {
-            if (inv.getStatus() == EmailInvitation.Status.ACCEPTED
-                    && !inv.getInviter().getId().equals(user.getId())) {
-                configurePartner(user, inv.getInviter().getEmail());
-                configurePartner(inv.getInviter(), user.getEmail());
+            // Connect any accountability invitations this email already accepted
+            // anonymously via the emailed token link (same partner wiring as
+            // decideEmailInvite, deferred until the account exists).
+            for (EmailInvitation inv : emailInviteRepo
+                    .findByInviteeEmailIgnoreCaseOrderByCreatedAtDesc(email)) {
+                if (inv.getStatus() == EmailInvitation.Status.ACCEPTED
+                        && !inv.getInviter().getId().equals(user.getId())) {
+                    configurePartner(user, inv.getInviter().getEmail());
+                    configurePartner(inv.getInviter(), user.getEmail());
+                }
             }
+
+            String otp = issueOtp(email, false);
+            String token = createSession(user);
+            return new SignupTxResult(user, otp, token);
+        });
+
+        boolean mailed = emailService.sendOtpEmail(email, txResult.otp());
+        if (!mailed) {
+            clearOtpCooldown(email, null);
         }
 
-        String otp = issueOtp(email, false);
-        boolean mailed = emailService.sendOtpEmail(email, otp);
-        String token = createSession(user);
-
         Map<String, Object> res = new LinkedHashMap<>();
-        res.put("token", token);
-        res.put("user", sanitizeUser(user));
-        res.put("verificationRequired", !user.isEmailVerified());
+        res.put("token", txResult.token());
+        res.put("user", sanitizeUser(txResult.user()));
+        res.put("verificationRequired", !txResult.user().isEmailVerified());
         res.put("otpSent", mailed);
         res.put("otpPolicy", otpPolicy());
-        res.put("cooldownUntil", otpCooldownUntil(Instant.now()));
+        res.put("cooldownUntil", mailed ? otpCooldownUntil(Instant.now()) : 0L);
         if (!mailed) {
             res.put("emailFailure", emailService.lastDeliveryStatus().name());
             res.put("emailFailureClass", emailService.lastDeliveryErrorClass());
@@ -232,7 +243,7 @@ public class MindfortService {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Enter your password.");
         }
 
-        AppUser user = userRepo.findByEmail(email)
+        AppUser user = findUserByEmail(email)
                 .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "Incorrect email or password."));
 
         if (!passwordEncoder.matches(password, user.getPasswordHash())) {
@@ -256,20 +267,24 @@ public class MindfortService {
         return m;
     }
 
-    @Transactional
     public Map<String, Object> sendOtp(AppUser user) {
-        String otp = issueOtp(user.getEmail(), true);
-        boolean mailed = emailService.sendOtpEmail(user.getEmail(), otp);
+        String email = normalizeEmail(user.getEmail());
+        Instant previousLastSentAt = findOtpByEmail(email).map(EmailOtp::getLastSentAt).orElse(null);
+        String otp = new TransactionTemplate(transactionManager).execute(status -> issueOtp(email, true));
+        boolean mailed = emailService.sendOtpEmail(email, otp);
+        if (!mailed) {
+            clearOtpCooldown(email, previousLastSentAt);
+        }
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("sent", mailed);
         res.put("otpPolicy", otpPolicy());
-        res.put("cooldownUntil", otpCooldownUntil(Instant.now()));
+        res.put("cooldownUntil", mailed ? otpCooldownUntil(Instant.now()) : 0L);
         if (!mailed) {
             res.put("emailFailure", emailService.lastDeliveryStatus().name());
             res.put("emailFailureClass", emailService.lastDeliveryErrorClass());
         }
         res.put("message", mailed
-                ? "Verification code sent to " + user.getEmail() + "."
+                ? "Verification code sent to " + email + "."
                 : "Verification email could not be sent. Check your email settings and try again.");
         return res;
     }
@@ -278,7 +293,8 @@ public class MindfortService {
     // even though the method throws an ApiException to the caller.
     public Map<String, Object> verifyOtp(AppUser user, String code) {
         Instant now = Instant.now();
-        EmailOtp record = otpRepo.findByEmail(user.getEmail())
+        String email = normalizeEmail(user.getEmail());
+        EmailOtp record = findOtpByEmail(email)
                 .orElseThrow(() -> new ApiException(HttpStatus.BAD_REQUEST, "Verification code is missing or expired. Request a new one."));
 
         if (record.getLockedUntil() != null && record.getLockedUntil().isAfter(now)) {
@@ -346,13 +362,16 @@ public class MindfortService {
         }
 
         Instant now = Instant.now();
-        PasswordResetToken rec = resetRepo.findByEmail(email).orElseGet(PasswordResetToken::new);
+        PasswordResetToken rec = resetRepo.findByEmail(email)
+                .or(() -> resetRepo.findByEmailIgnoreCase(email))
+                .orElseGet(PasswordResetToken::new);
         boolean existing = rec.getEmail() != null;
+        Instant previousLastSentAt = rec.getLastSentAt();
         if (existing) {
             enforceResetRequestLimits(rec, now);
         }
 
-        Optional<AppUser> found = userRepo.findByEmail(email);
+        Optional<AppUser> found = findUserByEmail(email);
         if (found.isEmpty()) {
             return res;
         }
@@ -376,10 +395,12 @@ public class MindfortService {
         boolean sent = emailService.sendPasswordResetEmail(email, token, resetExpiryMinutes);
         if (!sent) {
             res.put("emailFailure", emailService.lastDeliveryStatus().name());
-            // Keep the rate-limit counters, but invalidate the undelivered token.
+            // Keep the rate-limit counters, invalidate the undelivered token, and do not
+            // block an immediate retry on transient SMTP failure.
             rec.setTokenHash(null);
             rec.setUserId(null);
             rec.setExpiresAt(null);
+            rec.setLastSentAt(previousLastSentAt);
             resetRepo.save(rec);
         }
         return res;
@@ -396,6 +417,7 @@ public class MindfortService {
 
         Instant now = Instant.now();
         PasswordResetToken rec = resetRepo.findByEmail(email)
+                .or(() -> resetRepo.findByEmailIgnoreCase(email))
                 .orElseThrow(() -> new ApiException(HttpStatus.BAD_REQUEST,
                         "Reset token is invalid or has expired. Request a new one."));
 
@@ -454,15 +476,25 @@ public class MindfortService {
     @Transactional
     public void deleteAccount(AppUser user) {
         String uid = user.getId();
+        String email = normalizeEmail(user.getEmail());
         sessionRepo.deleteByUserId(uid);
-        otpRepo.deleteByEmail(user.getEmail());
-        resetRepo.deleteByEmail(user.getEmail());
+        otpRepo.deleteByEmailIgnoreCase(email);
+        resetRepo.deleteByEmailIgnoreCase(email);
         focusRepo.deleteByUserId(uid);
         scheduleRepo.deleteByUserId(uid);
         ruleRepo.deleteByUserId(uid);
         friendRepo.deleteByInviterIdOrInviteeId(uid, uid);
         approvalRepo.deleteByRequesterIdOrApproverId(uid, uid);
         emailInviteRepo.deleteByInviterId(uid);
+        for (EmailInvitation inv : emailInviteRepo.findByInviteeEmailIgnoreCaseOrderByCreatedAtDesc(email)) {
+            if (inv.getStatus() == EmailInvitation.Status.PENDING
+                    || inv.getStatus() == EmailInvitation.Status.ACCEPTED) {
+                inv.setStatus(EmailInvitation.Status.REVOKED);
+                inv.setRespondedAt(Instant.now());
+                emailInviteRepo.save(inv);
+                clearPartnerConfiguration(inv.getInviter(), email);
+            }
+        }
         prefsRepo.findById(uid).ifPresent(prefsRepo::delete);
         sessionRepo.flush();
         userRepo.deleteById(uid);
@@ -511,22 +543,30 @@ public class MindfortService {
             if (!VALID_PARTNER_MODES.contains(pm)) {
                 throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid accountability partner mode.");
             }
+            String prevMode = prefs.getPartnerMode() == null ? "" : prefs.getPartnerMode();
+            String prevEmail = normalizeEmail(prefs.getPartnerEmail());
             String nextEmail = "friend".equals(pm)
                     ? normalizeEmail(body.get("partnerEmail") == null ? "" : String.valueOf(body.get("partnerEmail")))
                     : "";
             if (isProtectionLocked(prefs)
-                    && (!pm.equals(prefs.getPartnerMode())
-                        || !nextEmail.equalsIgnoreCase(prefs.getPartnerEmail()))) {
+                    && (!pm.equals(prevMode)
+                        || !nextEmail.equalsIgnoreCase(prevEmail))) {
                 authorizeProtectedDisable(user, prefs, "partner");
             }
             if ("friend".equals(pm)) {
                 String pe = nextEmail;
                 validateEmail(pe);
-                if (pe.equals(user.getEmail())) {
+                if (pe.equalsIgnoreCase(user.getEmail())) {
                     throw new ApiException(HttpStatus.BAD_REQUEST, "Choose someone other than yourself.");
+                }
+                if (!prevEmail.isEmpty() && !prevEmail.equalsIgnoreCase(pe)) {
+                    disconnectPartnerLink(user, prevEmail);
                 }
                 prefs.setPartnerEmail(pe);
             } else {
+                if ("friend".equals(prevMode) && !prevEmail.isEmpty()) {
+                    disconnectPartnerLink(user, prevEmail);
+                }
                 prefs.setPartnerEmail("");
             }
             prefs.setPartnerMode(pm);
@@ -1317,9 +1357,25 @@ public class MindfortService {
         return String.valueOf(100000 + random.nextInt(900000));
     }
 
-    private String issueOtp(String email, boolean enforceLimits) {
+    private Optional<AppUser> findUserByEmail(String email) {
+        return userRepo.findByEmail(email).or(() -> userRepo.findByEmailIgnoreCase(email));
+    }
+
+    private Optional<EmailOtp> findOtpByEmail(String email) {
+        return otpRepo.findByEmail(email).or(() -> otpRepo.findByEmailIgnoreCase(email));
+    }
+
+    private void clearOtpCooldown(String email, Instant previousLastSentAt) {
+        findOtpByEmail(email).ifPresent(rec -> {
+            rec.setLastSentAt(previousLastSentAt);
+            otpRepo.save(rec);
+        });
+    }
+
+    private String issueOtp(String rawEmail, boolean enforceLimits) {
+        String email = normalizeEmail(rawEmail);
         Instant now = Instant.now();
-        EmailOtp rec = otpRepo.findByEmail(email).orElseGet(EmailOtp::new);
+        EmailOtp rec = findOtpByEmail(email).orElseGet(EmailOtp::new);
         boolean existing = rec.getEmail() != null;
 
         if (enforceLimits && existing) {
@@ -1896,9 +1952,15 @@ public class MindfortService {
 
     @Transactional
     public Map<String, Object> inviteFriend(AppUser inviter, String rawEmail) {
+        return inviteFriend(inviter, rawEmail, null);
+    }
+
+    @Transactional
+    public Map<String, Object> inviteFriend(AppUser inviter, String rawEmail, String baseUrlOverride) {
         String email = normalizeEmail(rawEmail);
+        String inviterEmail = normalizeEmail(inviter.getEmail());
         validateEmail(email);
-        if (email.equalsIgnoreCase(inviter.getEmail())) {
+        if (email.equalsIgnoreCase(inviterEmail)) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "You cannot invite yourself.");
         }
 
@@ -1918,12 +1980,12 @@ public class MindfortService {
                 .anyMatch(old -> old.getInviteeEmail().equalsIgnoreCase(email)
                         && activeEmail.contains(old.getStatus()));
         boolean reverseEmailPairExists = emailInviteRepo
-                .findByInviteeEmailIgnoreCaseOrderByCreatedAtDesc(inviter.getEmail()).stream()
+                .findByInviteeEmailIgnoreCaseOrderByCreatedAtDesc(inviterEmail).stream()
                 .anyMatch(old -> old.getInviter().getEmail().equalsIgnoreCase(email)
                         && (old.getStatus() == EmailInvitation.Status.ACCEPTED
                         || (old.getStatus() == EmailInvitation.Status.PENDING
                         && old.getTokenExpiresAt() != null && old.getTokenExpiresAt().isAfter(now))));
-        Optional<AppUser> existing = userRepo.findByEmail(email);
+        Optional<AppUser> existing = findUserByEmail(email);
         List<FriendInvitation.Status> activeFriends = List.of(
                 FriendInvitation.Status.PENDING, FriendInvitation.Status.ACCEPTED);
         boolean friendPairExists = existing.isPresent()
@@ -1946,9 +2008,9 @@ public class MindfortService {
         inv.setTokenExpiresAt(now.plus(7, ChronoUnit.DAYS));
         emailInviteRepo.save(inv);
 
-        String link = publicBaseUrl.replaceAll("/+$", "")
+        String link = resolvePublicBaseUrl(baseUrlOverride)
                 + "/api/accountability/invite/action?token=" + token;
-        if (!emailService.sendFriendInviteEmail(email, inviter.getEmail(), link)) {
+        if (!emailService.sendFriendInviteEmail(email, inviterEmail, link)) {
             throw new ApiException(HttpStatus.BAD_GATEWAY,
                     "Invitation email could not be sent. No pending request was created.");
         }
@@ -2040,14 +2102,29 @@ public class MindfortService {
     }
 
     private void configurePartner(AppUser user, String partnerEmail) {
+        String normalized = normalizeEmail(partnerEmail);
+        if (normalized.isEmpty() || normalized.equalsIgnoreCase(user.getEmail())) {
+            return;
+        }
         UserPreferences prefs = getOrCreatePrefs(user);
         if (!"friend".equals(prefs.getPartnerMode())
-                || !partnerEmail.equalsIgnoreCase(prefs.getPartnerEmail())) {
+                || !normalized.equalsIgnoreCase(prefs.getPartnerEmail())) {
             prefs.setPartnerMode("friend");
-            prefs.setPartnerEmail(partnerEmail);
+            prefs.setPartnerEmail(normalized);
             prefs.setRuleVersion(prefs.getRuleVersion() + 1);
             prefsRepo.save(prefs);
         }
+    }
+
+    private String resolvePublicBaseUrl(String baseUrlOverride) {
+        String configured = publicBaseUrl == null ? "" : publicBaseUrl.trim().replaceAll("/+$", "");
+        if (!configured.isEmpty() && !configured.startsWith("http://localhost:") && !configured.equals("http://localhost")) {
+            return configured;
+        }
+        if (baseUrlOverride != null && !baseUrlOverride.isBlank()) {
+            return baseUrlOverride.trim().replaceAll("/+$", "");
+        }
+        return configured.isEmpty() ? "http://localhost:8080" : configured;
     }
 
     private EmailInvitation findEmailInvite(String rawToken) {
@@ -2269,6 +2346,10 @@ public class MindfortService {
         inv.setStatus(accept ? FriendInvitation.Status.ACCEPTED : FriendInvitation.Status.REJECTED);
         inv.setRespondedAt(Instant.now());
         friendRepo.save(inv);
+        if (accept) {
+            configurePartner(inv.getInviter(), user.getEmail());
+            configurePartner(user, inv.getInviter().getEmail());
+        }
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("accepted", accept);
         res.put("email", accept ? inv.getInviter().getEmail() : null);
@@ -2332,21 +2413,10 @@ public class MindfortService {
         });
     }
 
-    @Transactional
-    public Map<String, Object> removeAccountabilityPartner(AppUser user) {
-        UserPreferences prefs = getOrCreatePrefs(user);
-        refreshExpiredProtection(prefs);
-        String partnerEmail = normalizeEmail(prefs.getPartnerEmail());
-        if (isProtectionLocked(prefs)) authorizeProtectedDisable(user, prefs, "partner");
-        if (partnerEmail.isBlank()) {
-            prefs.setPartnerMode("");
-            prefs.setPartnerEmail("");
-            prefs.setPendingFriendJson(null);
-            prefsRepo.save(prefs);
-            return Map.of("removed", true, "hadPartner", false);
-        }
-
-        AppUser partner = userRepo.findByEmail(partnerEmail).orElse(null);
+    private void disconnectPartnerLink(AppUser user, String partnerEmail) {
+        String cleanPartner = normalizeEmail(partnerEmail);
+        if (cleanPartner.isBlank()) return;
+        AppUser partner = findUserByEmail(cleanPartner).orElse(null);
         if (partner != null) {
             UserPreferences otherPrefs = prefsRepo.findById(partner.getId()).orElse(null);
             if (otherPrefs != null && isProtectionLocked(otherPrefs)) {
@@ -2366,24 +2436,37 @@ public class MindfortService {
             }
             clearPartnerConfiguration(partner, user.getEmail());
         }
-        for (EmailInvitation invitation : emailInviteRepo.findByInviterIdOrderByCreatedAtDesc(user.getId())) {
-            if (invitation.getInviteeEmail().equalsIgnoreCase(partnerEmail)
-                    && (invitation.getStatus() == EmailInvitation.Status.PENDING
-                        || invitation.getStatus() == EmailInvitation.Status.ACCEPTED)) {
-                invitation.setStatus(EmailInvitation.Status.REVOKED);
-                invitation.setRespondedAt(Instant.now());
-                emailInviteRepo.save(invitation);
+        retireEmailInvites(user, cleanPartner);
+        if (partner != null) {
+            retireEmailInvites(partner, user.getEmail());
+        } else {
+            for (EmailInvitation invitation : emailInviteRepo.findByInviteeEmailIgnoreCaseOrderByCreatedAtDesc(user.getEmail())) {
+                if (invitation.getInviter().getEmail().equalsIgnoreCase(cleanPartner)
+                        && (invitation.getStatus() == EmailInvitation.Status.PENDING
+                            || invitation.getStatus() == EmailInvitation.Status.ACCEPTED)) {
+                    invitation.setStatus(EmailInvitation.Status.REVOKED);
+                    invitation.setRespondedAt(Instant.now());
+                    emailInviteRepo.save(invitation);
+                }
             }
         }
-        for (EmailInvitation invitation : emailInviteRepo.findByInviteeEmailIgnoreCaseOrderByCreatedAtDesc(user.getEmail())) {
-            if (invitation.getInviter().getEmail().equalsIgnoreCase(partnerEmail)
-                    && (invitation.getStatus() == EmailInvitation.Status.PENDING
-                        || invitation.getStatus() == EmailInvitation.Status.ACCEPTED)) {
-                invitation.setStatus(EmailInvitation.Status.REVOKED);
-                invitation.setRespondedAt(Instant.now());
-                emailInviteRepo.save(invitation);
-            }
+    }
+
+    @Transactional
+    public Map<String, Object> removeAccountabilityPartner(AppUser user) {
+        UserPreferences prefs = getOrCreatePrefs(user);
+        refreshExpiredProtection(prefs);
+        String partnerEmail = normalizeEmail(prefs.getPartnerEmail());
+        if (isProtectionLocked(prefs)) authorizeProtectedDisable(user, prefs, "partner");
+        if (partnerEmail.isBlank()) {
+            prefs.setPartnerMode("");
+            prefs.setPartnerEmail("");
+            prefs.setPendingFriendJson(null);
+            prefsRepo.save(prefs);
+            return Map.of("removed", true, "hadPartner", false);
         }
+
+        disconnectPartnerLink(user, partnerEmail);
         prefs.setPartnerMode("");
         prefs.setPartnerEmail("");
         prefs.setPendingFriendJson(null);
@@ -2422,7 +2505,15 @@ public class MindfortService {
 
     @Transactional
     public Map<String, Object> requestApproval(AppUser requester, String featureLabel, String featureKey) {
+        return requestApproval(requester, featureLabel, featureKey, null);
+    }
+
+    @Transactional
+    public Map<String, Object> requestApproval(AppUser requester, String featureLabel, String featureKey, String baseUrlOverride) {
         String approverEmail = trustedFriendEmail(requester);
+        if (approverEmail.equalsIgnoreCase(requester.getEmail())) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Choose someone other than yourself.");
+        }
         String label = featureLabel == null ? "" : featureLabel.trim();
         if (label.isEmpty() || label.length() > MAX_LABEL_LENGTH) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid feature label.");
@@ -2464,7 +2555,7 @@ public class MindfortService {
         req.setExpiresAt(now.plus(Math.max(1, approvalExpiryHours), ChronoUnit.HOURS));
         approvalRepo.save(req);
 
-        String link = publicBaseUrl.replaceAll("/+$", "")
+        String link = resolvePublicBaseUrl(baseUrlOverride)
                 + "/api/accountability/approve/action?token=" + token;
         if (!emailService.sendApprovalRequestEmail(approverEmail, requester.getEmail(), label, link)) {
             throw new ApiException(HttpStatus.BAD_GATEWAY,
