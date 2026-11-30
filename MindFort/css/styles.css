@@ -64,7 +64,8 @@ ul{list-style:none}
 .opt.on .dot::after{content:"";position:absolute;inset:3px;border-radius:50%;background:var(--coral)}
 .opt-t strong{display:block;font-size:.95rem;font-weight:600}
 .opt-t small{display:block;color:var(--muted);font-size:.8rem;line-height:1.35;margin-top:2px}
-.partner{padding:16px}
+.partner{padding:6px 14px}
+.partner.is-open{padding-bottom:14px}
 .partner-heading{display:flex;align-items:center;gap:10px}
 .partner-heading .ic{color:var(--coral)}
 .partner-instructions,.partner-note{color:var(--muted);font-size:.88rem;margin:12px 0}

@@ -9,6 +9,7 @@ import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.net.UnknownHostException;
 import java.util.Collections;
+import java.util.ArrayDeque;
 import java.util.IdentityHashMap;
 import java.util.Locale;
 import java.util.Set;
@@ -25,6 +26,58 @@ public final class SmtpFailureClassifier {
     private SmtpFailureClassifier() {
     }
 
+    /** Returns a value-free SMTP phase inferred from exception types and protocol wrapper classes. */
+    public static String phase(Exception exception) {
+        if (exception == null) return "UNKNOWN";
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        ArrayDeque<Throwable> pending = new ArrayDeque<>();
+        pending.add(exception);
+        String best = "SMTP_TRANSPORT";
+        int visited = 0;
+        while (!pending.isEmpty() && visited++ < 32) {
+            Throwable current = pending.removeFirst();
+            if (!seen.add(current)) continue;
+            String type = current.getClass().getSimpleName().toLowerCase(Locale.ROOT);
+            String message = current.getMessage() == null ? "" : current.getMessage().toLowerCase(Locale.ROOT);
+            if (type.contains("smtpaddressfailed")) return "RCPT_TO";
+            if (type.contains("smtpsenderfailed")) return "MAIL_FROM";
+            if (type.contains("smtpdata") || type.contains("smtpsendfailed")) return "DATA";
+            if (current instanceof AuthenticationFailedException || current instanceof MailAuthenticationException
+                    || type.contains("authentication")) best = "SMTP_AUTHENTICATION";
+            else if (current instanceof SSLException || message.contains("handshake")
+                    || message.contains("starttls") || message.contains("certificate")) best = "TLS_HANDSHAKE";
+            else if (current instanceof UnknownHostException) best = "DNS_RESOLUTION";
+            else if (current instanceof ConnectException || current instanceof SocketException) best = "TCP_CONNECTION";
+
+            if (current.getCause() != null) pending.addLast(current.getCause());
+            if (current instanceof MessagingException mailException
+                    && mailException.getNextException() != null) pending.addLast(mailException.getNextException());
+            for (Throwable suppressed : current.getSuppressed()) pending.addLast(suppressed);
+        }
+        return best;
+    }
+
+    /** A bounded chain of exception class names; never includes SMTP messages or credentials. */
+    public static String safeClassChain(Exception exception) {
+        if (exception == null) return "unknown";
+        Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
+        ArrayDeque<Throwable> pending = new ArrayDeque<>();
+        pending.add(exception);
+        StringBuilder result = new StringBuilder();
+        int visited = 0;
+        while (!pending.isEmpty() && visited++ < 32) {
+            Throwable current = pending.removeFirst();
+            if (!seen.add(current)) continue;
+            if (result.length() > 0) result.append(" <- ");
+            result.append(current.getClass().getSimpleName());
+            if (current.getCause() != null) pending.addLast(current.getCause());
+            if (current instanceof MessagingException mailException
+                    && mailException.getNextException() != null) pending.addLast(mailException.getNextException());
+            for (Throwable suppressed : current.getSuppressed()) pending.addLast(suppressed);
+        }
+        return result.toString();
+    }
+
     public static SmtpStatus classify(Exception exception) {
         if (exception == null) {
             return SmtpStatus.UNKNOWN_FAILURE;
@@ -37,9 +90,12 @@ public final class SmtpFailureClassifier {
         boolean sender = false;
 
         Set<Throwable> seen = Collections.newSetFromMap(new IdentityHashMap<>());
-        Throwable current = exception;
-        int depth = 0;
-        while (current != null && depth++ < 12 && seen.add(current)) {
+        ArrayDeque<Throwable> pending = new ArrayDeque<>();
+        pending.add(exception);
+        int visited = 0;
+        while (!pending.isEmpty() && visited++ < 32) {
+            Throwable current = pending.removeFirst();
+            if (!seen.add(current)) continue;
             String message = current.getMessage() == null
                     ? ""
                     : current.getMessage().toLowerCase(Locale.ROOT);
@@ -82,7 +138,12 @@ public final class SmtpFailureClassifier {
                 tls = true;
             }
 
-            current = current.getCause();
+            if (current.getCause() != null) pending.addLast(current.getCause());
+            if (current instanceof MessagingException mailException
+                    && mailException.getNextException() != null) {
+                pending.addLast(mailException.getNextException());
+            }
+            for (Throwable suppressed : current.getSuppressed()) pending.addLast(suppressed);
         }
 
         if (tls) return SmtpStatus.TLS_FAILED;

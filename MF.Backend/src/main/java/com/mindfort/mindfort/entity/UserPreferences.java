@@ -43,6 +43,12 @@ public class UserPreferences {
     @Column(nullable = false)
     private long ruleVersion = 1L;
 
+    @Column
+    private java.time.Instant uninstallProtectionStartedAt;
+
+    @Column
+    private java.time.Instant uninstallProtectionExpiresAt;
+
     public String getUserId() { return userId; }
     public void setUserId(String userId) { this.userId = userId; }
 
@@ -75,4 +81,9 @@ public class UserPreferences {
 
     public long getRuleVersion() { return ruleVersion; }
     public void setRuleVersion(long ruleVersion) { this.ruleVersion = ruleVersion; }
+
+    public java.time.Instant getUninstallProtectionStartedAt() { return uninstallProtectionStartedAt; }
+    public void setUninstallProtectionStartedAt(java.time.Instant value) { uninstallProtectionStartedAt = value; }
+    public java.time.Instant getUninstallProtectionExpiresAt() { return uninstallProtectionExpiresAt; }
+    public void setUninstallProtectionExpiresAt(java.time.Instant value) { uninstallProtectionExpiresAt = value; }
 }

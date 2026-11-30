@@ -19,14 +19,20 @@
     <h1 class="page-title">Blocking</h1>
 
     <div class="card partner" id="partnerCard">
-      <div class="partner-heading">
-        <svg class="ic ic-lg fill"><use href="#i-people"/></svg>
-        <span class="label big">Accountability Partner</span>
+      <div class="p-head">
+        <button type="button" class="p-toggle" id="partnerToggle" aria-expanded="false" aria-controls="partnerBody">
+          <span class="p-title"><span class="label big">Accountability Partner</span></span>
+          <svg class="p-chev" aria-hidden="true"><use href="#i-chev"/></svg>
+        </button>
       </div>
-      <p class="partner-instructions" id="partnerInstructions">Choose how you want accountability enforced.</p>
-      <div class="opts partner-options" id="partnerOptions" role="radiogroup" aria-label="Accountability method"></div>
-      <button type="button" class="pill pill-outline" id="btnPartner" hidden>Turn off accountability</button>
-      <div id="friendsBox" aria-live="polite"></div>
+      <div class="p-body" id="partnerBody" hidden>
+        <div class="p-body-in">
+          <p class="partner-instructions" id="partnerInstructions">Choose how you want accountability enforced.</p>
+          <div class="opts partner-options" id="partnerOptions" role="radiogroup" aria-label="Accountability method"></div>
+          <button type="button" class="pill pill-outline" id="btnPartner" hidden>Turn off accountability</button>
+          <div id="friendsBox" aria-live="polite"></div>
+        </div>
+      </div>
     </div>
 
     <div id="sections"></div>

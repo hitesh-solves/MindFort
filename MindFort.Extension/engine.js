@@ -153,6 +153,37 @@ function keywordCondition(r, resourceTypes) {
 // rules alongside the normal substring rule — substring matching unchanged.
 const KEYWORD_ALIASES = { 'yt': ['youtube.com', 'youtu.be'] };
 
+// Network routes for image/video result modes (All/Web remains accessible).
+const GOOGLE_SEARCH_DOMAIN_RE = '(?:[a-z0-9-]+\\.)*google\\.(?:com(?:\\.[a-z]{2})?|co\\.[a-z]{2}|[a-z]{2,})';
+const MEDIA_SEARCH_FILTERS = [
+  {regexFilter:'^https?://' + GOOGLE_SEARCH_DOMAIN_RE + '/search\\?(?:[^#]*&)?(?:tbm=isch|udm=2)(?:&|#|$)',label:'google-images'},
+  {regexFilter:'^https?://' + GOOGLE_SEARCH_DOMAIN_RE + '/search\\?(?:[^#]*&)?(?:tbm=vid|udm=7|udm=vid)(?:&|#|$)',label:'google-videos'},
+  {regexFilter:'^https?://' + GOOGLE_SEARCH_DOMAIN_RE + '/imghp(?:[/?#]|$)',label:'google-images-home'},
+  {requestDomains:['bing.com'],urlFilter:'*/images/search*',label:'bing-images'},
+  {requestDomains:['bing.com'],urlFilter:'*/videos/search*',label:'bing-videos'},
+  {requestDomains:['duckduckgo.com'],urlFilter:'*ia=images*',label:'duckduckgo-images'},
+  {requestDomains:['duckduckgo.com'],urlFilter:'*ia=videos*',label:'duckduckgo-videos'},
+  {requestDomains:['search.yahoo.com'],urlFilter:'*/search/images*',label:'yahoo-images'},
+  {requestDomains:['search.yahoo.com'],urlFilter:'*/search/video*',label:'yahoo-videos'},
+  {requestDomains:['search.yahoo.com'],urlFilter:'*/search/videos*',label:'yahoo-videos'}
+];
+
+function isMediaSearchUrl(value) {
+  try {
+    const u = new URL(value), host = u.hostname.toLowerCase(), path = u.pathname.toLowerCase();
+    if (new RegExp('(^|\\.)google\\.(?:com(?:\\.[a-z]{2})?|co\\.[a-z]{2}|[a-z]{2,})$').test(host)) {
+      if (/^\/imghp(?:\/|$)/.test(path)) return true;
+      return ['isch','vid'].includes(u.searchParams.get('tbm'))
+        || ['2','7','vid'].includes(u.searchParams.get('udm'));
+    }
+    if (/(^|\.)bing\.com$/.test(host)) return /^\/(images|videos)\/search(?:\/|$)/.test(path);
+    if (/(^|\.)duckduckgo\.com$/.test(host)) return ['images','videos'].includes(u.searchParams.get('ia'))
+      || ['images','videos'].includes(u.searchParams.get('iax'));
+    if (host === 'search.yahoo.com') return /\/search\/(images|video|videos)(?:\/|$)/.test(path);
+  } catch (_) { /* invalid URL */ }
+  return false;
+}
+
 // Category/schedule domain hints from the backend (adult, shorts, wachan,
 // tgsearch, media). Plain domains -> requestDomains; entries with a path
 // ('youtube.com/shorts') -> urlFilter substring. Mirrors backend
@@ -168,73 +199,156 @@ function categoryCondition(d, resourceTypes) {
   return uf ? { urlFilter: uf, resourceTypes } : null;
 }
 
-function buildDnrRules(payload, now) {
-  const rules = [];
-  const nowDate = now || new Date();
-  const activeSchedules = (payload.schedules || []).filter(s => inScheduleWindow(s, nowDate));
-  const schedCategories = new Set();
-  activeSchedules.forEach(s => (s.categories || []).forEach(c => schedCategories.add(String(c).trim())));
+function dnrQuotas(api) {
+  return {
+    total: Number(api && api.MAX_NUMBER_OF_DYNAMIC_RULES) || 5000,
+    unsafe: Number(api && api.MAX_NUMBER_OF_UNSAFE_DYNAMIC_RULES) || 5000,
+    regex: Number(api && api.MAX_NUMBER_OF_REGEX_RULES) || 1000
+  };
+}
 
-  // All rule itemTypes are enforced as URL matchers in the browser: 'site'
-  // rules match domains/keywords, 'app' rules match URLs containing the app
-  // name (best-effort browser equivalent of native-app blocking).
-  const details = (payload.ruleDetails || []).filter(r => r.value && String(r.value).trim().length >= 2);
-  let id = 1;
-  // never block the dashboard/backend itself
-  SELF_HOSTS.forEach(h => rules.push({ id: id++, priority: 3000,
-    action: { type: 'allow' },
-    condition: { urlFilter: '*://' + h + '*', resourceTypes: ['main_frame','sub_frame'] } }));
-  const scopeOk = r => !r.deviceScope || ['all','browser'].includes(r.deviceScope);
-
-  // whitelist first (higher priority number wins in DNR)
-  for (const r of details.filter(r => r.listType === 'white' && r.enabled !== false && scopeOk(r))) {
-    const cond = conditionFor(r, ['main_frame','sub_frame']);
-    if (cond) rules.push({ id: id++, priority: 2000, action: { type: 'allow' }, condition: cond });
-  }
-
-  for (const r of details.filter(r => r.listType === 'block' && r.enabled !== false && scopeOk(r))
-      .sort((a,b) => (a.priority ?? 100) - (b.priority ?? 100))) {
-    // skip category-tagged rules whose toggle is off
-    if (r.category && payload.toggles && payload.toggles[r.category] === false) continue;
-    const cond = conditionFor(r, ['main_frame']);
-    if (cond) rules.push({ id: id++, priority: 1000,
-      action: { type: 'redirect', redirect: { extensionPath: '/blocked.html' } }, condition: cond });
-    const aliasDomains = KEYWORD_ALIASES[String(r.value).toLowerCase().trim()];
-    if (aliasDomains) {
-      for (const ad of aliasDomains) {
-        const dom = toRequestDomain(ad);
-        if (dom) rules.push({ id: id++, priority: 1000,
-          action: { type: 'redirect', redirect: { extensionPath: '/blocked.html' } },
-          condition: { requestDomains: [dom], resourceTypes: ['main_frame'] } });
+function feedDomainGroups(feedRules) {
+  const groups = [];
+  for (const category of Object.keys(feedRules || {}).sort()) {
+    const sources = feedRules[category] || {};
+    for (const source of Object.keys(sources).sort()) {
+      const domains = [...new Set((sources[source] || []).map(toRequestDomain).filter(Boolean))].sort();
+      for (let offset = 0; offset < domains.length; offset += 500) {
+        groups.push({category, source, domains: domains.slice(offset, offset + 500)});
       }
     }
   }
+  return groups;
+}
 
-  // Category protections: built-in domain hints enforced while the matching
-  // dashboard toggle is ON, plus categories named by currently-active schedules
-  // (schedules apply during their window regardless of the toggle, matching
-  // backend evaluateTarget semantics).
+/* Build a deterministic plan. Explicit user rules keep their current DNR
+   behavior; category/feed/media rules use safe `block` actions to consume the
+   larger safe quota. User navigation rules are considered before feed batches. */
+function planDnrRules(payload, now, quotaOverrides) {
+  const quotas = {...{total: 30000, unsafe: 5000, regex: 1000}, ...(quotaOverrides || {})};
+  const candidates = [];
+  const add = (rule, source, entries = 1) => {
+    if (!rule) return false;
+    candidates.push({rule, source, entries});
+    return true;
+  };
+  const activeSchedules = (payload.schedules || []).filter(s => inScheduleWindow(s, now || new Date()));
+  const scheduled = new Set();
+  activeSchedules.forEach(s => (s.categories || []).forEach(c => scheduled.add(String(c).trim())));
   const toggles = payload.toggles || {};
-  const catDomains = payload.categoryDomains || {};
-  const enforcedCats = new Set();
-  for (const cat of Object.keys(catDomains)) {
-    if (toggles[cat] === true) enforcedCats.add(cat);
+  const details = payload.ruleDetails || [];
+  let invalidEntries = 0;
+
+  SELF_HOSTS.forEach(host => add({priority: 3000, action: {type: 'allow'},
+    condition: {urlFilter: '*://' + host + '*', resourceTypes: ['main_frame','sub_frame']}}, 'self-host'));
+
+  const scopeOk = r => !r.deviceScope || ['all','browser'].includes(r.deviceScope);
+  for (const r of details.filter(r => r.listType === 'white' && r.enabled !== false && scopeOk(r))) {
+    const condition = conditionFor(r, ['main_frame','sub_frame']);
+    if (!condition) { invalidEntries++; continue; }
+    add({priority: 2000, action: {type: 'allow'}, condition}, 'whitelist');
   }
-  schedCategories.forEach(c => enforcedCats.add(c));
-  const seenCatConds = new Set();
-  for (const cat of enforcedCats) {
-    for (const d of (catDomains[cat] || [])) {
-      const key = String(d).toLowerCase();
-      if (seenCatConds.has(key)) continue;
-      seenCatConds.add(key);
-      const cond = categoryCondition(d, ['main_frame']);
-      if (cond) rules.push({ id: id++, priority: 800,
-        action: { type: 'redirect', redirect: { extensionPath: '/blocked.html' } }, condition: cond });
+
+  for (const r of details.filter(r => r.listType === 'block' && r.enabled !== false && scopeOk(r))
+      .sort((a,b) => (a.priority ?? 100) - (b.priority ?? 100) || String(a.id || '').localeCompare(String(b.id || '')))) {
+    if (r.category && toggles[r.category] === false) continue;
+    const condition = conditionFor(r, ['main_frame']);
+    if (!condition) { invalidEntries++; continue; }
+    add({priority: 1000, action: {type: 'redirect', redirect: {extensionPath: '/blocked.html'}}, condition}, 'user-block');
+    for (const domain of KEYWORD_ALIASES[String(r.value).toLowerCase().trim()] || []) {
+      const requestDomain = toRequestDomain(domain);
+      if (requestDomain) add({priority: 1000, action: {type: 'redirect', redirect: {extensionPath: '/blocked.html'}},
+        condition: {requestDomains: [requestDomain], resourceTypes: ['main_frame']}}, 'user-alias');
     }
   }
-  // Chrome caps dynamic DNR rules (~5000); stay safely under so one oversized
-  // account degrades to "first N rules" instead of a total sync failure.
-  return rules.slice(0, 4900);
+
+  const categoryDomains = payload.categoryDomains || {};
+  const enabledCategories = new Set(Object.keys(categoryDomains).filter(c => toggles[c] === true));
+  scheduled.forEach(c => enabledCategories.add(c));
+  const seenCategory = new Set();
+  for (const category of [...enabledCategories].sort()) {
+    for (const value of categoryDomains[category] || []) {
+      const raw = String(value).toLowerCase().trim();
+      if (seenCategory.has(category + ':' + raw)) continue;
+      seenCategory.add(category + ':' + raw);
+      const condition = categoryCondition(raw, ['main_frame','sub_frame']);
+      if (!condition) { invalidEntries++; continue; }
+      add({priority: 800, action: {type: 'block'}, condition}, 'category');
+    }
+  }
+
+  const mediaEnabled = toggles.media === true || scheduled.has('media');
+  if (mediaEnabled) {
+    for (const filter of MEDIA_SEARCH_FILTERS) {
+      const {label, ...condition} = filter;
+      add({priority: 850, action: {type: 'block'},
+        condition: {...condition, resourceTypes: ['main_frame','sub_frame']}}, 'media-search:' + label);
+    }
+  }
+
+  const activeFeedGroups = toggles.adult === true || scheduled.has('adult')
+    ? feedDomainGroups(payload.feedRules || {}) : [];
+  const feedDomainsPlanned = activeFeedGroups.reduce((sum, group) => sum + group.domains.length, 0);
+  for (const group of activeFeedGroups) {
+    add({priority: 790, action: {type: 'block'},
+      condition: {requestDomains: group.domains, resourceTypes: ['main_frame','sub_frame']}},
+      'feed:' + group.category + ':' + group.source, group.domains.length);
+  }
+
+  const rules = [];
+  const skippedBySource = {};
+  let unsafeUsed = 0, regexUsed = 0, entriesSkipped = invalidEntries;
+  let rulesSkipped = 0, feedDomainsInstalled = 0, feedDomainsSkipped = 0;
+  for (const candidate of candidates) {
+    const isUnsafe = candidate.rule.action.type === 'redirect' || candidate.rule.action.type === 'modifyHeaders';
+    const usesRegex = !!candidate.rule.condition.regexFilter;
+    if (rules.length >= Math.max(0, quotas.total)
+        || (isUnsafe && unsafeUsed >= Math.max(0, quotas.unsafe))
+        || (usesRegex && regexUsed >= Math.max(0, quotas.regex))) {
+      rulesSkipped++;
+      entriesSkipped += candidate.entries;
+      skippedBySource[candidate.source] = (skippedBySource[candidate.source] || 0) + 1;
+      if (candidate.source.startsWith('feed:')) feedDomainsSkipped += candidate.entries;
+      continue;
+    }
+    rules.push({...candidate.rule, id: rules.length + 1});
+    if (isUnsafe) unsafeUsed++;
+    if (usesRegex) regexUsed++;
+    if (candidate.source.startsWith('feed:')) feedDomainsInstalled += candidate.entries;
+  }
+
+  const categoryEntryCount = [...enabledCategories].reduce((sum, c) => sum + (categoryDomains[c] || []).length, 0);
+  const mediaEntryCount = mediaEnabled ? MEDIA_SEARCH_FILTERS.length : 0;
+  const rawFeedDomains = (payload.feedRules && payload.feedRules.adult)
+    ? Object.values(payload.feedRules.adult).reduce((n, values) => n + (values || []).length, 0) : 0;
+  return {
+    rules,
+    stats: {
+      rulesReceived: details.length + rawFeedDomains + categoryEntryCount + mediaEntryCount,
+      rulesGenerated: candidates.length,
+      rulesInstalled: rules.length,
+      rulesSkipped,
+      entriesSkipped,
+      feedDomainsReceived: rawFeedDomains,
+      feedDomainsInstalled,
+      feedDomainsSkipped: Math.max(0, rawFeedDomains - feedDomainsInstalled),
+      feedDomainsPlanned,
+      skippedBySource,
+      invalidEntries,
+      unsafeRulesGenerated: candidates.filter(c => c.rule.action.type === 'redirect' || c.rule.action.type === 'modifyHeaders').length,
+      quotas
+    }
+  };
+}
+
+function buildDnrRules(payload, now, quotas) {
+  return planDnrRules(payload, now, quotas).rules;
+}
+
+async function replaceRulesAtomically(dnr, api) {
+  const existing = await api.getDynamicRules();
+  await api.updateDynamicRules({removeRuleIds: existing.map(r => r.id), addRules: dnr});
+  return api.getDynamicRules();
 }
 
 /* Diagnostics: evaluate INSTALLED DNR rules against a URL.
@@ -254,38 +368,35 @@ function urlFilterMatch(pattern, url) {
   try { return new RegExp(re).test(url.toLowerCase()); } catch (e) { return false; }
 }
 
-function dnrRuleMatches(rule, url) {
+function dnrRuleMatches(rule, request) {
   const c = rule.condition || {};
+  const details = typeof request === 'string' ? {url: request, type: 'main_frame'} : (request || {});
+  const url = String(details.url || '');
+  const type = String(details.type || 'main_frame');
+  const initiatorHost = normHost(details.initiator || '');
   const u = url.toLowerCase();
   let host = '';
   try { host = new URL(url).hostname.toLowerCase(); } catch (e) { return false; }
   // excludedRequestDomains / excludedInitiatorDomains support
   const excl = c.excludedRequestDomains || [];
   if (excl.some(d => host === d || host.endsWith('.' + d))) return false;
-  let condMatch = false;
-  if (c.requestDomains && c.requestDomains.length) {
-    condMatch = c.requestDomains.some(d => host === d || host.endsWith('.' + d));
-  } else if (c.urlFilter) {
-    condMatch = urlFilterMatch(c.urlFilter, u);
-  } else if (c.regexFilter) {
-    try { condMatch = new RegExp(c.regexFilter).test(u); } catch (e) { condMatch = false; }
-  } else {
-    condMatch = true; // e.g. domainType-only rules
+  if (c.requestDomains && c.requestDomains.length
+      && !c.requestDomains.some(d => host === d || host.endsWith('.' + d))) return false;
+  if (c.urlFilter && !urlFilterMatch(c.urlFilter, u)) return false;
+  if (c.regexFilter) {
+    try { if (!new RegExp(c.regexFilter).test(u)) return false; } catch (_) { return false; }
   }
-  if (!condMatch) return false;
+  if (c.initiatorDomains && c.initiatorDomains.length
+      && !c.initiatorDomains.some(d => domainMatches(String(d).toLowerCase(), initiatorHost))) return false;
   const rt = c.resourceTypes || [];
-  if (rt.length && !rt.includes('main_frame')) {
-    // our block rules are main_frame; allow rules may include sub_frame —
-    // for top-level navigation diagnostics treat main_frame as required
-    if (!rt.includes('main_frame')) return false;
-  }
+  if (rt.length && !rt.includes(type)) return false;
   return true;
 }
 
 /* Given installed DNR rules and a URL, return matching rules sorted by
    priority desc plus the winning action (allow beats block on ties). */
 function diagnoseUrl(rules, url) {
-  const matches = (rules || []).filter(r => dnrRuleMatches(r, url));
+  const matches = (rules || []).filter(r => dnrRuleMatches(r, {url, type: 'main_frame'}));
   matches.sort((a, b) => (b.priority || 0) - (a.priority || 0) ||
     ((a.action && a.action.type === 'allow') ? -1 : 1) - ((b.action && b.action.type === 'allow') ? -1 : 1));
   const win = matches[0] || null;
@@ -300,4 +411,4 @@ function diagnoseUrl(rules, url) {
   };
 }
 
-if (typeof module !== 'undefined') { module.exports = { evaluateUrl, buildDnrRules, inScheduleWindow, ruleMatchesTarget, diagnoseUrl, dnrRuleMatches, urlFilterMatch }; }
+if (typeof module !== 'undefined') { module.exports = { evaluateUrl, buildDnrRules, planDnrRules, dnrQuotas, feedDomainGroups, replaceRulesAtomically, inScheduleWindow, ruleMatchesTarget, diagnoseUrl, dnrRuleMatches, urlFilterMatch, categoryCondition, conditionFor, isMediaSearchUrl, MEDIA_SEARCH_FILTERS }; }

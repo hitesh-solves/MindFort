@@ -14,7 +14,7 @@
       {k:'wachan', t:'Block WhatsApp channels', info:'Blocks WhatsApp channels and updates.'},
       {k:'tgsearch', t:'Block Telegram search', info:'Blocks the search feature inside Telegram.'}]},
     {title:'Advanced Blocking', icon:'ban', rows:[
-      {k:'uninstall', t:'Uninstall protection', info:'Makes it harder to remove MindFort while blocking is active.'},
+      {k:'uninstall', t:'Uninstall protection', info:'Locks protected dashboard settings for a chosen duration. It cannot prevent removal of an extension on an unmanaged browser.'},
       {k:'browsers', t:'Block unsupported browsers', info:'Blocks browsers that MindFort cannot filter.'},
       {k:'newapps', t:'Block newly installed apps', info:'Automatically blocks apps as soon as they are installed.'}]},
     {title:'Customize Blocked screen', icon:'phone', rows:[
@@ -30,6 +30,8 @@
   const DEFAULTS = {
     toggles:{}, lists:{block:{apps:[],sites:[]}, white:{apps:[],sites:[]}},
     partnerMode:'', partnerEmail:'', pending:{friend:null, delay:{}},
+    uninstallProtection:{active:false,startedAt:null,expiresAt:null,remainingMillis:0,
+      backendSettingsLocked:false,extensionRemovalEnforced:false,managedPolicyRequired:true},
     screen:{msg:'This page is blocked.', count:3, redirect:''},
     schedules:[], focusEnd:0
   };
@@ -38,6 +40,7 @@
   let otpPolicy = {resendCooldownSeconds:60, expiryMinutes:15};
   let otpCooldownUntil = 0, otpTimer = null, otpOrigin = null;
   let resetStage = 'request', resetEmailForReset = '';
+  let draftPartnerMode = null, partnerApprovalStatus = 'none';
 
   function applyState(raw){
     const d = Object.assign(clone(DEFAULTS), raw || {});
@@ -48,6 +51,7 @@
     };
     d.pending = Object.assign({friend:null, delay:{}}, d.pending);
     d.pending.delay = d.pending.delay || {};
+    d.uninstallProtection = Object.assign({}, DEFAULTS.uninstallProtection, d.uninstallProtection || {});
     d.screen = Object.assign({}, DEFAULTS.screen, d.screen);
     d.schedules = Array.isArray(d.schedules) ? d.schedules : [];
     d.focusEnd = raw && raw.focus && raw.focus.endTime ? Number(raw.focus.endTime) : Number(d.focusEnd || 0);
@@ -127,6 +131,15 @@
   dlg.addEventListener('click', e => { if(e.target === dlg) closeDlg(null); });
   $('dlgForm').onsubmit = e => { e.preventDefault(); if(!dlgDone) return; closeDlg(dlgDone.sel ? dlgDone.sel.value : (dlgDone.inp.hidden ? true : dlgDone.inp.value)); };
 
+  function setPartnerOpen(open){
+    const card=$('partnerCard'), body=$('partnerBody'), button=$('partnerToggle');
+    if(!card||!body||!button) return;
+    card.classList.toggle('is-open',!!open); body.hidden=!open;
+    button.setAttribute('aria-expanded',String(!!open));
+  }
+  $('partnerToggle').onclick=()=>setPartnerOpen($('partnerBody').hidden);
+  setPartnerOpen(false);
+
   /* navigation */
   const views = ['blocking','blocklist','account'];
   function route(){
@@ -176,7 +189,18 @@
     const m = Math.max(0, Math.ceil(ms/60000)), h = Math.floor(m/60);
     return h ? `${h}h ${m%60}m` : `${m}m`;
   }
+  function protectionIsActive(){
+    const expiry=Date.parse(state.uninstallProtection?.expiresAt||'');
+    return Number.isFinite(expiry) && expiry>Date.now();
+  }
+  function fmtProtectionRemaining(ms){
+    const minutes=Math.max(0,Math.ceil(ms/60000)), days=Math.floor(minutes/1440), hours=Math.floor((minutes%1440)/60);
+    return days ? `${days}d ${hours}h` : hours ? `${hours}h ${minutes%60}m` : `${minutes}m`;
+  }
   async function gate(label, key){
+    if(state.uninstallProtection && state.uninstallProtection.active){
+      return gateFriend(label,key);
+    }
     switch(state.partnerMode){
       case 'myself':    return gateMyself(label, key);
       case 'timedelay': return gateDelay(label, key);
@@ -255,18 +279,16 @@
       const st = await MFAuth.request('/accountability/friend/status','POST',{featureKey});
       if(st.status === 'approved'){
         const c = await MFAuth.request('/accountability/friend/consume','POST',{featureKey});
-        if(c.consumed){ toast('Friend approved — change applied.'); return true; }
+        if(c.consumed){ partnerApprovalStatus='none'; toast('Your partner approved this requested change.'); return true; }
       }
       if(st.status === 'pending'){
-        const r = await ask({title:'Waiting for friend approval', ok:'Cancel request', cancelText:'Keep waiting',
-          body:'Your trusted friend has not responded yet. The approval code expires in 24 hours.'});
-        if(r){
-          try{ await MFAuth.request('/accountability/friend/request','POST',{featureLabel:label,featureKey}); }catch(_e){}
-          toast('Request cancelled');
-        }
+        partnerApprovalStatus='pending'; renderBlocking();
+        await ask({title:'Authorization request pending', ok:'Refresh status', cancelText:'Close',
+          body:'Your Accountability Partner has an email with Accept and Reject actions. This request expires in 24 hours.'});
         return false;
       }
       if(st.status === 'rejected'){
+        partnerApprovalStatus='rejected'; renderBlocking();
         toast('Your trusted friend declined this request. Protection stays on.');
         return false;
       }
@@ -275,6 +297,7 @@
     // No request yet: create one — the trusted person receives an email approval code.
     try{
       const res = await MFAuth.request('/accountability/friend/request','POST',{featureLabel:label,featureKey});
+      partnerApprovalStatus='pending';
       state.pending.friend = { label, at: Date.now() };
       save(true); renderBlocking();
       toast(res.message || 'Approval request sent to your trusted friend.');
@@ -296,7 +319,13 @@
         MFAuth.request('/accountability/friends', 'GET'),
         MFAuth.request('/accountability/invites', 'GET')
       ]);
-      friendsData = {friends:results[0], emailInvites:results[1]};
+      const friendResult = results[0] || {};
+      friendsData = {
+        friends: Array.isArray(friendResult) ? friendResult : (Array.isArray(friendResult.friends) ? friendResult.friends : []),
+        sent: Array.isArray(friendResult.sent) ? friendResult.sent : [],
+        received: Array.isArray(friendResult.received) ? friendResult.received : [],
+        emailInvites: results[1]
+      };
       renderFriends();
     }catch(e){
       box.textContent = 'Could not load Accountability Partner status (' + (e.status || 'network') + '): ' + (e.message || 'request failed');
@@ -306,7 +335,7 @@
   function renderFriends(){
     const box = $('friendsBox'); if(!box) return;
     box.innerHTML = '';
-    if(state.partnerMode!=='friend') return;
+    if(state.partnerMode!=='friend' && draftPartnerMode!=='friend') return;
     if(!isApiAuthed()){
       const note=document.createElement('p'); note.className='partner-note';
       note.textContent='Log in to send an Accountability Partner request.'; box.append(note); return;
@@ -331,14 +360,32 @@
       pill.className='partner-state '+(current.status==='accepted'?'partner-state-accepted':current.status==='pending'?'partner-state-pending':'partner-state-rejected');
       pill.textContent=current.status==='accepted'?'Accepted':current.status==='pending'?'Pending':'Rejected';
       row.append(email,pill); box.append(row);
+      if(current.status==='accepted' || current.status==='pending'){
+        const remove=document.createElement('button'); remove.type='button';
+        remove.className='pill pill-outline partner-remove';
+        remove.textContent=current.status==='pending'?'Cancel request':'Remove partner';
+        remove.onclick=async()=>{
+          if(current.status==='accepted' && state.uninstallProtection?.active){
+            if(!(await gate('Remove Accountability Partner','partner'))) return;
+          }
+          remove.disabled=true;
+          try{
+            await MFAuth.request('/accountability/partner','DELETE');
+            draftPartnerMode=null; partnerApprovalStatus='none';
+            await loadFriends(); renderPartner(); toast('Accountability Partner removed.');
+          }catch(e){toast(e.message||'The partner could not be removed.');}
+          finally{remove.disabled=false;}
+        };
+        box.append(remove);
+      }
     }
     if(!current||current.status==='rejected'){
       const form=document.createElement('form'); form.className='partner-request-form';
-      const label=document.createElement('label'); label.className='field'; label.append(document.createTextNode('Gmail address'));
+      const label=document.createElement('label'); label.className='field'; label.append(document.createTextNode("Enter your friend's Gmail address"));
       const input=document.createElement('input'); input.type='email'; input.name='email'; input.autocomplete='email'; input.required=true;
       input.placeholder='friend@gmail.com'; input.value=current&&current.status==='rejected'?'':(preferred||'');
       label.append(input);
-      const button=document.createElement('button'); button.type='submit'; button.className='btn'; button.textContent='Send request';
+      const button=document.createElement('button'); button.type='submit'; button.className='btn'; button.textContent='Send Request';
       form.append(label,button); box.append(form);
       form.onsubmit=async event=>{
         event.preventDefault();
@@ -349,12 +396,12 @@
         button.disabled=true; button.textContent='Sending…';
         try{
           await MFAuth.request('/accountability/friends/invite','POST',{email:emailValue});
-          state.partnerMode='friend'; state.partnerEmail=emailValue; save(true);
+          draftPartnerMode=null; state.partnerMode='friend'; state.partnerEmail=emailValue; save(true);
           await loadFriends();
         }catch(e){
           toast(e.message||'The request could not be sent.');
           await loadFriends();
-        }finally{ button.disabled=false; button.textContent='Send request'; }
+        }finally{ button.disabled=false; button.textContent='Send Request'; }
       };
     }
     if(current&&current.status==='pending'){
@@ -366,6 +413,15 @@
     if(r.k === 'msg') return state.screen.msg;
     if(r.k === 'count') return state.screen.count + (state.screen.count === 1 ? ' second' : ' seconds');
     if(r.k === 'redir') return state.screen.redirect || 'Not set';
+    if(r.k === 'uninstall'){
+      if(protectionIsActive()){
+        const expiry=new Date(state.uninstallProtection.expiresAt);
+        const auth=partnerApprovalStatus==='pending'?' Partner authorization pending.':partnerApprovalStatus==='rejected'?' Partner rejected the last request.':'';
+        return `Dashboard settings locked until ${expiry.toLocaleString()} · ${fmtProtectionRemaining(expiry.getTime()-Date.now())} remaining.${auth} Extension removal is not enforced.`;
+      }
+      if(state.uninstallProtection?.expiresAt) return 'Duration ended. You can turn off this setting or start a new lock.';
+      return 'Locks dashboard setting changes for a duration; unmanaged browser removal is not prevented.';
+    }
     const d = state.pending.delay[r.k];
     if(state.partnerMode === 'timedelay' && d) return Date.now() >= d ? 'Waiting period over: you can turn it off' : 'Can be turned off in ' + fmtDur(d - Date.now());
     if(state.partnerMode === 'friend' && state.pending.friend && state.pending.friend.label === r.t) return 'Waiting for friend approval';
@@ -403,7 +459,7 @@
   function renderPartner(){
     const host=$('partnerOptions'); if(!host) return;
     host.innerHTML='';
-    const mode=state.partnerMode || '';
+    const mode=draftPartnerMode || state.partnerMode || '';
     Object.entries(MODES).forEach(([key, value])=>{
       const b=document.createElement('button'); b.type='button'; b.className='opt'+(mode===key?' on':'');
       b.setAttribute('role','radio'); b.setAttribute('aria-checked', String(mode===key));
@@ -413,20 +469,59 @@
       const desc=document.createElement('small'); desc.textContent=value.d;
       txt.append(title,desc); b.append(dot,txt); b.onclick=()=>chooseMode(key); host.append(b);
     });
-    $('btnPartner').hidden=!mode;
-    $('partnerInstructions').textContent=mode==='friend'?'Enter your trusted person’s email address.':mode==='myself'?MODES.myself.d:mode==='timedelay'?MODES.timedelay.d:'Choose how you want accountability enforced.';
+    $('btnPartner').hidden=!mode || mode==='friend';
+    $('partnerInstructions').textContent=mode==='friend'?'Send an invitation to one trusted person.':mode==='myself'?MODES.myself.d:mode==='timedelay'?MODES.timedelay.d:'Choose how you want accountability enforced.';
     loadFriends();
   }
   const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
   async function chooseMode(mode){
-    if(state.partnerMode===mode) return;
+    if((draftPartnerMode||state.partnerMode)===mode) return;
     if(mode==='friend' && !requireAuth({view:'blocking',message:'Log in to use Friend accountability.',action:()=>chooseMode('friend')})) return;
+    if(mode==='friend'){
+      draftPartnerMode='friend';
+      renderPartner(); renderBlocking();
+      return;
+    }
     const prev={mode:state.partnerMode,email:state.partnerEmail,pending:clone(state.pending)};
-    state.partnerMode=mode; state.partnerEmail=mode==='friend'?state.partnerEmail:'';
+    state.partnerMode=mode; state.partnerEmail=''; draftPartnerMode=null;
     if(isApiAuthed()){
       if(!(await saveToServer())){state.partnerMode=prev.mode;state.partnerEmail=prev.email;state.pending=prev.pending;renderPartner();return;}
     } else save(true);
     renderPartner(); renderBlocking(); toast(MODES[mode].t+' is now active');
+  }
+
+  async function changeUninstallProtection(){
+    if(!isApiAuthed()){
+      if(!requireAuth({view:'blocking',message:'Log in to configure duration-based protection.'})) return;
+      return;
+    }
+    if(protectionIsActive()){
+      if(!(await gate('Disable Uninstall Protection','uninstall'))) return;
+      const previous=!!state.toggles.uninstall;
+      state.toggles.uninstall=false;
+      if(!(await saveToServer())){state.toggles.uninstall=previous;renderBlocking();return;}
+      partnerApprovalStatus='none'; renderBlocking(); toast('Protection was disabled with authorization.');
+      return;
+    }
+    let choice=await ask({title:'Lock your protection',body:'How many days do you want to lock your protection?',ok:'Next',select:[
+      {l:'1 day',v:'1'},{l:'3 days',v:'3'},{l:'7 days',v:'7'},{l:'15 days',v:'15'},{l:'30 days',v:'30'},{l:'Custom number of days',v:'custom'}
+    ]});
+    if(choice===null) return;
+    let days=Number(choice);
+    if(choice==='custom'){
+      const value=await ask({title:'Custom protection duration',body:'Enter a whole number from 1 to 365 days.',input:'Days',ok:'Next'});
+      if(typeof value!=='string') return;
+      days=Number(value.trim());
+    }
+    if(!Number.isInteger(days)||days<1||days>365){toast('Choose a whole number from 1 to 365 days.');return;}
+    const expiry=new Date(Date.now()+days*86400000);
+    const confirmed=await ask({title:'Confirm protection lock',body:`Lock dashboard setting changes for ${days} day${days===1?'':'s'}, until ${expiry.toLocaleString()}? A normal Chrome extension cannot prevent removal or disabling on an unmanaged browser.`,ok:'Start lock'});
+    if(!confirmed) return;
+    try{
+      const protection=await MFAuth.request('/protection/start','POST',{days});
+      state.uninstallProtection=protection; state.toggles.uninstall=true;
+      save(true); renderBlocking(); toast('Dashboard settings locked until '+new Date(protection.expiresAt).toLocaleString());
+    }catch(e){toast(e.message||'Protection could not be started.');}
   }
 
   function renderBlocking(){
@@ -445,7 +540,18 @@
         if(sub){ const sm = document.createElement('small'); sm.textContent = sub; wrap.append(sm); }
         label.append(wrap); row.append(label);
 
-        if(r.edit){
+        if(r.k==='uninstall'){
+          const cb=document.createElement('input'); cb.type='checkbox'; cb.className='switch';
+          cb.setAttribute('aria-label',r.t);
+          cb.checked=protectionIsActive() || !!state.toggles.uninstall;
+          cb.onchange=async()=>{
+            const requested=cb.checked;
+            cb.checked=!requested;
+            await changeUninstallProtection();
+            renderBlocking();
+          };
+          row.append(cb);
+        } else if(r.edit){
           const b = document.createElement('button'); b.className = 'edit'; b.setAttribute('aria-label', 'Edit ' + r.t); b.innerHTML = ic('pencil','fill');
           b.onclick = () => editScreen(r.k); row.append(b);
         } else {
@@ -453,7 +559,7 @@
           cb.checked = !!state.toggles[r.k];
           cb.onchange = async () => {
             const want = cb.checked;
-            if(!want && state.partnerMode){
+            if(!want && (state.partnerMode || protectionIsActive())){
               cb.checked = true;                       // stay ON until the partner check passes
               const ok = await gate(r.t, r.k);
               if(!ok){ renderBlocking(); return; }
@@ -494,7 +600,7 @@
       cb.checked = !!sched.enabled;
       cb.onchange = async () => {
         const want = cb.checked;
-        if(!want && state.partnerMode){
+        if(!want && (state.partnerMode || protectionIsActive())){
           cb.checked = true;
           if(!(await gate(sched.name, 'sched_' + sched.id))){ renderBlocking(); return; }
         }
@@ -520,7 +626,7 @@
       ed.onclick = () => editSchedule(idx);
       const rm = document.createElement('button'); rm.className = 'info'; rm.setAttribute('aria-label', 'Delete ' + sched.name); rm.innerHTML = ic('trash');
       rm.onclick = async () => {
-        if(sched.enabled && state.partnerMode && !(await gate(sched.name, 'sched_' + sched.id))) return;
+        if(sched.enabled && (state.partnerMode || protectionIsActive()) && !(await gate(sched.name, 'sched_' + sched.id))) return;
         if(isApiAuthed() && sched.id){
           try{ await MFAuth.request('/schedules/' + encodeURIComponent(sched.id), 'DELETE'); }
           catch(err){ toast(err.message); return; }
@@ -588,6 +694,8 @@
   async function editSchedule(idx){
     const sched = state.schedules[idx];
     if(!sched) return;
+    if(sched.enabled && (state.partnerMode || protectionIsActive())
+        && !(await gate(sched.name, 'sched_' + sched.id))) return;
     const payload = await promptScheduleDetails(sched);
     if(!payload) return;
     if(isApiAuthed() && sched.id){
@@ -1089,7 +1197,19 @@
       if(u) await syncFromServer();
       handleInviteLink(u);
     });
-    setInterval(() => { if(!dlg.open && Object.keys(state.pending.delay).length && !$('view-blocking').hidden) renderBlocking(); }, 60000);
+    setInterval(async () => {
+      if(dlg.open) return;
+      if(Object.keys(state.pending.delay).length && !$('view-blocking').hidden) renderBlocking();
+      if(!state.uninstallProtection?.expiresAt) return;
+      if(protectionIsActive()) { if(!$('view-blocking').hidden) renderBlocking(); return; }
+      if(state.toggles.uninstall && isApiAuthed()){
+        try{
+          await MFAuth.request('/protection/status','GET');
+          state=applyState(await MFAuth.request('/user/data','GET'));
+          save(true); renderBlocking();
+        }catch(_){ /* backend remains the protection authority */ }
+      }
+    }, 60000);
   }
   init();
 })();

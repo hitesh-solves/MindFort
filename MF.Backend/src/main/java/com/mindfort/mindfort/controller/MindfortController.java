@@ -69,6 +69,27 @@ public class MindfortController {
         return service.saveUserData(requireUser(auth), body);
     }
 
+    @GetMapping("/protection/status")
+    public Map<String, Object> protectionStatus(Authentication auth) {
+        return service.protectionStatus(requireUser(auth));
+    }
+
+    @PostMapping("/protection/start")
+    public Map<String, Object> startProtection(Authentication auth, @RequestBody Map<String, Object> body) {
+        Object raw = body.get("days");
+        int days;
+        try { days = raw instanceof Number n ? n.intValue() : Integer.parseInt(String.valueOf(raw)); }
+        catch (RuntimeException ex) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Choose a whole number of days from 1 to 365.");
+        }
+        return service.startUninstallProtection(requireUser(auth), days);
+    }
+
+    @DeleteMapping("/accountability/partner")
+    public Map<String, Object> removeAccountabilityPartner(Authentication auth) {
+        return service.removeAccountabilityPartner(requireUser(auth));
+    }
+
     @GetMapping("/settings")
     public Map<String, Object> getSettings(Authentication auth) {
         return service.getSettings(requireUser(auth));
@@ -231,8 +252,52 @@ public class MindfortController {
 
     @PostMapping("/accountability/approve")
     public Map<String, Object> approveRespond(@RequestBody Map<String, String> body) {
-        return service.respondToApproval(body.get("token"),
-                "approve".equalsIgnoreCase(body.get("decision")));
+        String decision = body.get("decision");
+        if (!"approve".equalsIgnoreCase(decision) && !"reject".equalsIgnoreCase(decision)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Decision must be approve or reject.");
+        }
+        return service.respondToApproval(body.get("token"), "approve".equalsIgnoreCase(decision));
+    }
+
+    @GetMapping(value = "/accountability/approve/action", produces = MediaType.TEXT_HTML_VALUE)
+    public ResponseEntity<String> approvalActionPage(@RequestParam String token, @RequestParam String decision) {
+        if (!"approve".equalsIgnoreCase(decision) && !"reject".equalsIgnoreCase(decision)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid authorization decision.");
+        }
+        Map<String, Object> info = service.approvalInfo(token);
+        String action = decision.toLowerCase(java.util.Locale.ROOT);
+        String verb = "approve".equals(action) ? "Accept" : "Reject";
+        String body = "<!doctype html><html lang='en'><meta charset='utf-8'>"
+                + "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                + "<title>MindFort approval request</title><body style='font:16px Arial,sans-serif;color:#28313b;background:#f6f7f9;padding:32px'>"
+                + "<main style='max-width:520px;margin:8vh auto;background:#fff;padding:32px;border-radius:14px'>"
+                + "<h1 style='color:#ef5b4e'>MindFort approval request</h1><p><strong>"
+                + htmlEscape(String.valueOf(info.get("requesterEmail"))) + "</strong> asked to change protected setting: <strong>"
+                + htmlEscape(String.valueOf(info.get("featureLabel"))) + "</strong>.</p>"
+                + "<p>Confirm to " + verb.toLowerCase(java.util.Locale.ROOT)
+                + " this one change. Opening the email link alone does not record a decision.</p>"
+                + "<form method='post' action='/api/accountability/approve/action'>"
+                + "<input type='hidden' name='token' value='" + htmlEscape(token) + "'>"
+                + "<input type='hidden' name='decision' value='" + action + "'>"
+                + "<button type='submit' style='background:#ef5b4e;color:#fff;border:0;border-radius:7px;padding:12px 22px;font-size:16px'>Confirm "
+                + verb + "</button></form></main></body></html>";
+        return safeInviteHtml(body);
+    }
+
+    @PostMapping(value = "/accountability/approve/action", consumes = MediaType.APPLICATION_FORM_URLENCODED_VALUE,
+            produces = MediaType.TEXT_HTML_VALUE)
+    public ResponseEntity<String> approvalActionSubmit(@RequestParam String token, @RequestParam String decision) {
+        if (!"approve".equalsIgnoreCase(decision) && !"reject".equalsIgnoreCase(decision)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid authorization decision.");
+        }
+        Map<String, Object> result = service.respondToApproval(token, "approve".equalsIgnoreCase(decision));
+        String status = "approved".equals(result.get("decision")) ? "Accepted" : "Rejected";
+        String body = "<!doctype html><html lang='en'><meta charset='utf-8'>"
+                + "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+                + "<title>MindFort approval updated</title><body style='font:16px Arial,sans-serif;color:#28313b;background:#f6f7f9;padding:32px'>"
+                + "<main style='max-width:520px;margin:8vh auto;background:#fff;padding:32px;border-radius:14px'>"
+                + "<h1 style='color:#ef5b4e'>Request " + status + "</h1><p>Your response was recorded for this request only.</p></main></body></html>";
+        return safeInviteHtml(body);
     }
 
     @PostMapping("/accountability/delay/start")
@@ -378,4 +443,5 @@ public class MindfortController {
     public Map<String, Object> removeFriend(Authentication auth, @PathVariable String id) {
         return service.removeFriend(requireUser(auth), id);
     }
+
 }

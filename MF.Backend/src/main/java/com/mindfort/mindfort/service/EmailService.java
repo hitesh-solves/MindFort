@@ -98,10 +98,20 @@ public class EmailService {
     public boolean sendApprovalRequestEmail(String approverEmail, String requesterEmail,
                                             String featureLabel, String link) {
         String text = requesterEmail + " is asking for your approval to turn off \"" + featureLabel
-                + "\" in MindFort.\n\nReview and approve or decline here:\n" + link
+                + "\" in MindFort.\n\nReview and choose an action:\n\nAccept: " + link + "&decision=approve"
+                + "\nReject: " + link + "&decision=reject"
                 + "\n\nThis link expires in 24 hours and can only be used once.";
+        String accept = htmlEscape(link + "&decision=approve");
+        String reject = htmlEscape(link + "&decision=reject");
+        String html = "<div style='font-family:Arial,sans-serif;color:#28313b;max-width:560px;margin:auto'>"
+                + "<h2 style='color:#ef5b4e'>MindFort authorization request</h2><p><strong>"
+                + htmlEscape(requesterEmail) + "</strong> asked to turn off <strong>" + htmlEscape(featureLabel)
+                + "</strong>.</p><p>Choose an action. The confirmation page records the decision only after you submit it.</p>"
+                + "<p style='margin:28px 0'><a href='" + accept + "' style='background:#ef5b4e;color:#fff;padding:12px 22px;border-radius:7px;text-decoration:none;margin-right:10px'>Accept</a>"
+                + "<a href='" + reject + "' style='background:#f1f2f4;color:#303943;padding:12px 22px;border-radius:7px;text-decoration:none'>Reject</a></p>"
+                + "<p>This request expires in 24 hours and can be used once.</p></div>";
         return sendMime("approval request email", approverEmail,
-                "MindFort approval request from " + requesterEmail, text);
+                "MindFort approval request from " + requesterEmail, text, html);
     }
 
     private boolean sendMime(String purpose, String toEmail, String subject, String text) {
@@ -125,15 +135,8 @@ public class EmailService {
             // Log the exception CLASS CHAIN only (never messages — they can
             // contain credentials/server responses). This reveals the real
             // failure stage without exposing secrets.
-            StringBuilder chain = new StringBuilder();
-            Throwable t = ex;
-            int depth = 0;
-            while (t != null && depth++ < 8) {
-                if (chain.length() > 0) chain.append(" <- ");
-                chain.append(t.getClass().getSimpleName());
-                t = t.getCause();
-            }
-            log.warn("[MindFort Mail] {} delivery failed: {} | chain: {}", purpose, status, chain);
+            log.warn("[MindFort Mail] {} delivery failed: {} | phase={} | chain={}", purpose, status,
+                    SmtpFailureClassifier.phase(ex), SmtpFailureClassifier.safeClassChain(ex));
             return false;
         }
     }

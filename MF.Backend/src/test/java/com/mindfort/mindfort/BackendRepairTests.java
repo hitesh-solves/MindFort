@@ -119,7 +119,7 @@ class BackendRepairTests {
         ReflectionTestUtils.setField(config, "host", "smtp.gmail.com");
         ReflectionTestUtils.setField(config, "password", "abcd efgh ijkl mnop");
 
-        ReflectionTestUtils.invokeMethod(config, "normalizeGmailAppPasswordForDelivery");
+        ReflectionTestUtils.invokeMethod(config, "configureMailSender");
 
         assertEquals("abcdefghijklmnop", ReflectionTestUtils.invokeMethod(config, "getPassword"));
         assertEquals("abcdefghijklmnop", sender.getPassword());

@@ -34,6 +34,7 @@ import java.util.Arrays;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
 import java.util.Set;
@@ -376,6 +377,27 @@ public class ExternalListService {
 
     public Optional<String> matchingAdultSource(String domain) {
         return findMatchingSource(adultDomains, domain);
+    }
+
+    /** Stable, enabled-only source snapshot for device clients. */
+    public Map<String, List<String>> domainsForCategory(String category) {
+        String wanted = category == null ? "" : category.trim();
+        ConcurrentHashMap<String, Set<String>> sourceMap = switch (wanted) {
+            case "external_adult" -> adultDomains;
+            case "external_gambling" -> gamblingDomains;
+            case "external_threat" -> threatDomains;
+            case "external_ad_tracker" -> adTrackerDomains;
+            default -> null;
+        };
+        if (sourceMap == null) return Map.of();
+        Map<String, List<String>> snapshot = new java.util.LinkedHashMap<>();
+        for (SourceDefinition definition : SOURCES) {
+            if (!definition.category().equals(wanted) || !sourceEnabled(definition.id())) continue;
+            Set<String> domains = sourceMap.get(definition.id());
+            if (domains == null || domains.isEmpty()) continue;
+            snapshot.put(definition.id(), domains.stream().sorted().toList());
+        }
+        return java.util.Collections.unmodifiableMap(snapshot);
     }
 
     public Optional<String> matchingGamblingSource(String domain) {

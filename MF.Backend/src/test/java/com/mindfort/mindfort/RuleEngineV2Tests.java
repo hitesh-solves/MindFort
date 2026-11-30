@@ -1,10 +1,13 @@
 package com.mindfort.mindfort;
 
 import com.mindfort.mindfort.entity.AppUser;
+import com.mindfort.mindfort.entity.UserPreferences;
 import com.mindfort.mindfort.repository.AppUserRepository;
+import com.mindfort.mindfort.repository.UserPreferencesRepository;
 import com.mindfort.mindfort.service.EmailService;
 import com.mindfort.mindfort.service.ExternalListService;
 import com.mindfort.mindfort.service.MindfortService;
+import com.mindfort.mindfort.service.ApiException;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -19,6 +22,7 @@ import org.springframework.web.context.WebApplicationContext;
 
 import java.util.List;
 import java.util.Map;
+import java.time.Instant;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -37,6 +41,7 @@ class RuleEngineV2Tests {
 
     @Autowired private MindfortService service;
     @Autowired private AppUserRepository userRepository;
+    @Autowired private UserPreferencesRepository preferencesRepository;
     @Autowired private ExternalListService externalListService;
     @Autowired private WebApplicationContext webApplicationContext;
 
@@ -50,6 +55,36 @@ class RuleEngineV2Tests {
         mockMvc = MockMvcBuilders.webAppContextSetup(webApplicationContext)
                 .apply(SecurityMockMvcConfigurers.springSecurity())
                 .build();
+    }
+
+    @Test
+    void durationProtectionPersistsAndRejectsDirectProtectedToggleWrites() {
+        AppUser user = createVerifiedUser("protection-lock");
+        service.saveUserData(user, Map.of("toggles", Map.of("adult", true)));
+        Map<String, Object> lock = service.startUninstallProtection(user, 3);
+        assertEquals(true, lock.get("active"));
+        assertEquals(true, lock.get("backendSettingsLocked"));
+        assertEquals(false, lock.get("extensionRemovalEnforced"));
+
+        Map<String, Object> reloaded = service.getSettings(user);
+        assertEquals(true, ((Map<?, ?>) reloaded.get("uninstallProtection")).get("active"));
+        ApiException rejected = assertThrows(ApiException.class,
+                () -> service.saveUserData(user, Map.of("toggles", Map.of("adult", false))));
+        assertEquals(org.springframework.http.HttpStatus.FORBIDDEN, rejected.getStatus());
+    }
+
+    @Test
+    void expiredProtectionIsClearedByBackendStatusRefresh() {
+        AppUser user = createVerifiedUser("protection-expiry");
+        service.startUninstallProtection(user, 1);
+        UserPreferences preferences = preferencesRepository.findById(user.getId()).orElseThrow();
+        preferences.setUninstallProtectionExpiresAt(Instant.now().minusSeconds(1));
+        preferencesRepository.saveAndFlush(preferences);
+
+        Map<String, Object> status = service.protectionStatus(user);
+        assertEquals(false, status.get("active"));
+        Map<String, Object> settings = service.getSettings(user);
+        assertEquals(false, ((Map<?, ?>) settings.get("toggles")).get("uninstall"));
     }
 
     private AppUser createVerifiedUser(String prefix) {
@@ -174,6 +209,12 @@ class RuleEngineV2Tests {
         @SuppressWarnings("unchecked")
         Map<String, Set<String>> gambling =
                 (Map<String, Set<String>>) ReflectionTestUtils.getField(externalListService, "gamblingDomains");
+        @SuppressWarnings("unchecked")
+        Map<String, Boolean> runtimeEnabled =
+                (Map<String, Boolean>) ReflectionTestUtils.getField(externalListService, "runtimeEnabled");
+        Boolean previousPornEnabled = runtimeEnabled.put("sb-porn", true);
+        boolean previousListsEnabled = (boolean) ReflectionTestUtils.getField(externalListService, "globalEnabled");
+        ReflectionTestUtils.setField(externalListService, "globalEnabled", true);
         try {
             adult.put("sb-porn", Set.of("feed-adult.example.com"));
             gambling.put("sb-gambling", Set.of("feed-casino.example.com"));
@@ -181,8 +222,13 @@ class RuleEngineV2Tests {
             Map<String, Object> before = service.evaluateTarget(
                     user, "https://feed-adult.example.com/", "site");
             assertEquals(false, before.get("blocked"));
+            Map<String, Object> beforeSnapshot = service.getDeviceRules(user);
+            assertTrue(((Map<?, ?>) beforeSnapshot.get("feedRules")).isEmpty());
 
             service.saveUserData(user, Map.of("toggles", Map.of("adult", true, "gambling", true)));
+            Map<?, ?> feedRules = (Map<?, ?>) service.getDeviceRules(user).get("feedRules");
+            assertEquals(List.of("feed-adult.example.com"),
+                    ((Map<?, ?>) feedRules.get("adult")).get("sb-porn"));
 
             Map<String, Object> adultHit = service.evaluateTarget(
                     user, "https://sub.feed-adult.example.com/x", "site");
@@ -202,6 +248,9 @@ class RuleEngineV2Tests {
         } finally {
             adult.clear();
             gambling.clear();
+            if (previousPornEnabled == null) runtimeEnabled.remove("sb-porn");
+            else runtimeEnabled.put("sb-porn", previousPornEnabled);
+            ReflectionTestUtils.setField(externalListService, "globalEnabled", previousListsEnabled);
             service.deleteAccount(user);
         }
     }

@@ -2,7 +2,11 @@
    keywords/domains. Runs on Google and Bing results pages only. */
 'use strict';
 
-const SEARCH_HOSTS = ['www.google.com', 'google.com', 'www.bing.com', 'bing.com', 'duckduckgo.com', 'search.yahoo.com'];
+const SEARCH_HOSTS = ['www.bing.com', 'bing.com', 'duckduckgo.com', 'search.yahoo.com'];
+function isSearchHost(host) {
+  return /(^|\.)google\.(?:com(?:\.[a-z]{2})?|co\.[a-z]{2}|[a-z]{2,})$/.test(host)
+    || SEARCH_HOSTS.includes(host);
+}
 
 function loadRules() {
   return new Promise(res => chrome.storage.local.get(['mf_rules_payload'],
@@ -62,24 +66,76 @@ function ancestorToHide(a) {
   return a.closest('.g, li.b_algo, .result, .b_algo, [data-sokoban-container]') || a.closest('div') || a;
 }
 
-function hideMediaTabs() {
-  // 'media' toggle: hide Images/Videos search tabs on Google & Bing.
-  // Text search itself is untouched.
-  const sels = [
-    'a[href*="tbm=isch"]',   // Google Images
-    'a[href*="tbm=vid"]',    // Google Videos
-    'a[href*="bing.com/images"]', 'a[href*="bing.com/videos"]'
-  ];
-  sels.forEach(sel => document.querySelectorAll(sel).forEach(a => {
-    const tab = a.closest('[role="tab"], li, div') || a;
-    tab.style.display = 'none';
+function mediaSearchKind(value) {
+  try {
+    const u=new URL(value), host=u.hostname.toLowerCase(), path=u.pathname.toLowerCase();
+    if (/(^|\.)google\.(?:com(?:\.[a-z]{2})?|co\.[a-z]{2}|[a-z]{2,})$/.test(host)) {
+      if (/^\/imghp(?:\/|$)/.test(path)) return 'images';
+      if (u.searchParams.get('tbm')==='isch' || u.searchParams.get('udm')==='2') return 'images';
+      if (u.searchParams.get('tbm')==='vid' || ['7','vid'].includes(u.searchParams.get('udm'))) return 'videos';
+    }
+    if (/(^|\.)bing\.com$/.test(host)) {
+      if (/^\/images\/search(?:\/|$)/.test(path)) return 'images';
+      if (/^\/videos\/search(?:\/|$)/.test(path)) return 'videos';
+    }
+    if (/(^|\.)duckduckgo\.com$/.test(host)) {
+      if (u.searchParams.get('ia')==='images' || u.searchParams.get('iax')==='images') return 'images';
+      if (u.searchParams.get('ia')==='videos' || u.searchParams.get('iax')==='videos') return 'videos';
+    }
+    if (host==='search.yahoo.com') {
+      if (/\/search\/images(?:\/|$)/.test(path)) return 'images';
+      if (/\/search\/(?:video|videos)(?:\/|$)/.test(path)) return 'videos';
+    }
+  } catch (_) { /* invalid URL */ }
+  return null;
+}
+
+function allSearchUrl(value) {
+  const u=new URL(value), host=u.hostname.toLowerCase();
+  if (/(^|\.)google\.(?:com(?:\.[a-z]{2})?|co\.[a-z]{2}|[a-z]{2,})$/.test(host)) {
+    u.pathname='/search'; u.searchParams.delete('tbm'); u.searchParams.delete('udm');
+  }
+  else if (/(^|\.)bing\.com$/.test(host)) u.pathname='/search';
+  else if (/(^|\.)duckduckgo\.com$/.test(host)) { u.searchParams.delete('ia'); u.searchParams.delete('iax'); u.searchParams.set('ia','web'); }
+  else if (host==='search.yahoo.com') u.pathname='/search';
+  return u.href;
+}
+
+function updateMediaTabs(enabled) {
+  const sels=['a[href*="tbm=isch"]','a[href*="tbm=vid"]','a[href*="udm=2"]','a[href*="udm=7"]','a[href*="udm=vid"]',
+    'a[href*="bing.com/images"]','a[href*="bing.com/videos"]','a[href*="ia=images"]','a[href*="ia=videos"]',
+    'a[href*="search/images"]','a[href*="search/video"]','a[href*="search/videos"]'];
+  sels.forEach(sel=>document.querySelectorAll(sel).forEach(a=>{
+    const tab=a.closest('[role="tab"],li')||a;
+    if(enabled){tab.setAttribute('aria-disabled','true');tab.dataset.mfMediaBlocked='1';tab.style.pointerEvents='none';tab.style.opacity='.48';}
+    else if(tab.dataset.mfMediaBlocked){tab.removeAttribute('aria-disabled');delete tab.dataset.mfMediaBlocked;tab.style.pointerEvents='';tab.style.opacity='';}
   }));
+}
+
+function showMediaNotice(kind) {
+  let note=document.getElementById('mf-media-search-blocked');
+  if(!note){note=document.createElement('div');note.id='mf-media-search-blocked';
+    note.style.cssText='padding:8px 12px;background:#fff5f4;color:#d9483c;border-radius:8px;font:13px system-ui;margin:8px 0';
+    (document.querySelector('#rso,#b_results,.results')||document.body).prepend(note);}
+  note.textContent=`MindFort blocked ${kind} search. All/Web search remains available.`;
+}
+
+function enforceMediaSearch(payload) {
+  const enabled=payload?.toggles?.media===true;
+  updateMediaTabs(enabled);
+  if(!enabled) return false;
+  const kind=mediaSearchKind(location.href);
+  if(!kind) return false;
+  showMediaNotice(kind);
+  const target=allSearchUrl(location.href);
+  if(target!==location.href) location.replace(target);
+  return true;
 }
 
 async function filter() {
   const payload = await loadRules();
   if (!payload || !payload.ruleDetails) return;
-  if (payload.toggles && payload.toggles.media === true) hideMediaTabs();
+  if (enforceMediaSearch(payload)) return;
   let hidden = 0;
   for (const a of resultLinks()) {
     let target = a.href;
@@ -100,12 +156,30 @@ async function filter() {
   }
 }
 
-if (SEARCH_HOSTS.includes(hostOf(location.hostname))) {
+if (typeof location !== 'undefined' && typeof document !== 'undefined'
+    && isSearchHost(hostOf(location.hostname))) {
   // run after results render; re-run on SPA navigations
   setTimeout(filter, 800);
   setTimeout(filter, 2500);
   let last = location.href;
+  document.addEventListener('click', async event=>{
+    const link=event.target?.closest?.('a[href]');
+    const tab=event.target?.closest?.('[role="tab"],button,a');
+    const label=(tab?.getAttribute('aria-label')||tab?.innerText||tab?.textContent||'').trim();
+    const target=link?.href||'';
+    const kind=mediaSearchKind(target);
+    if(!kind && !/^(images|videos)$/i.test(label)) return;
+    const payload=await loadRules();
+    if(payload?.toggles?.media!==true) return;
+    event.preventDefault(); event.stopImmediatePropagation();
+    showMediaNotice(kind||label.toLowerCase());
+    if(target && mediaSearchKind(target)) location.assign(allSearchUrl(target));
+  },true);
+  window.addEventListener('popstate',()=>{loadRules().then(p=>enforceMediaSearch(p));});
   new MutationObserver(() => {
-    if (location.href !== last) { last = location.href; setTimeout(filter, 800); }
+    if (location.href !== last) { last = location.href; setTimeout(filter, 300); }
   }).observe(document.documentElement, { subtree: true, childList: true });
+  setInterval(()=>{if(location.href!==last){last=location.href;filter();}},500);
 }
+
+if(typeof module!=='undefined') module.exports={mediaSearchKind,allSearchUrl};

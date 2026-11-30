@@ -61,7 +61,9 @@ public class MindfortService {
             "adult", ADULT_DOMAINS,
             "shorts", List.of("youtube.com/shorts"),
             "wachan", List.of("whatsapp.com/channel"),
-            "tgsearch", List.of("t.me", "web.telegram.org"),
+            // Telegram search is guarded by a narrow extension content script.
+            // No Telegram host is a DNR category block: chats and conversations stay reachable.
+            "tgsearch", List.of(),
             "media", List.of("images.google.com", "bing.com/images")
     );
 
@@ -471,6 +473,7 @@ public class MindfortService {
     @Transactional
     public Map<String, Object> getUserData(AppUser user) {
         UserPreferences prefs = getOrCreatePrefs(user);
+        refreshExpiredProtection(prefs);
         return buildUserState(user, prefs);
     }
 
@@ -481,6 +484,7 @@ public class MindfortService {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Request body is required.");
         }
         UserPreferences prefs = getOrCreatePrefs(user);
+        refreshExpiredProtection(prefs);
 
         if (body.get("toggles") instanceof Map<?, ?> rawToggles) {
             Map<String, Boolean> current = decodeBooleanMap(prefs.getTogglesJson());
@@ -488,7 +492,14 @@ public class MindfortService {
                 String k = String.valueOf(e.getKey());
                 if (VALID_TOGGLES.contains(k)) {
                     boolean next = Boolean.TRUE.equals(e.getValue());
-                    if (Boolean.TRUE.equals(current.get(k)) && !next) authorizeProtectedDisable(user, prefs, k);
+                    if ("uninstall".equals(k) && next && !isProtectionLocked(prefs)) {
+                        throw new ApiException(HttpStatus.BAD_REQUEST,
+                                "Choose a protection duration to enable this setting.");
+                    }
+                    if (Boolean.TRUE.equals(current.get(k)) && !next) {
+                        authorizeProtectedDisable(user, prefs, k);
+                        if ("uninstall".equals(k)) prefs.setUninstallProtectionExpiresAt(Instant.now());
+                    }
                     current.put(k, next);
                 }
             }
@@ -500,8 +511,16 @@ public class MindfortService {
             if (!VALID_PARTNER_MODES.contains(pm)) {
                 throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid accountability partner mode.");
             }
+            String nextEmail = "friend".equals(pm)
+                    ? normalizeEmail(body.get("partnerEmail") == null ? "" : String.valueOf(body.get("partnerEmail")))
+                    : "";
+            if (isProtectionLocked(prefs)
+                    && (!pm.equals(prefs.getPartnerMode())
+                        || !nextEmail.equalsIgnoreCase(prefs.getPartnerEmail()))) {
+                authorizeProtectedDisable(user, prefs, "partner");
+            }
             if ("friend".equals(pm)) {
-                String pe = normalizeEmail(body.get("partnerEmail") == null ? "" : String.valueOf(body.get("partnerEmail")));
+                String pe = nextEmail;
                 validateEmail(pe);
                 if (pe.equals(user.getEmail())) {
                     throw new ApiException(HttpStatus.BAD_REQUEST, "Choose someone other than yourself.");
@@ -537,13 +556,75 @@ public class MindfortService {
     @Transactional
     public Map<String, Object> getSettings(AppUser user) {
         UserPreferences prefs = getOrCreatePrefs(user);
+        refreshExpiredProtection(prefs);
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("toggles", decodeBooleanMap(prefs.getTogglesJson()));
         res.put("screen", buildScreenMap(prefs));
         res.put("partnerMode", prefs.getPartnerMode());
         res.put("partnerEmail", prefs.getPartnerEmail());
         res.put("pending", buildPendingMap(prefs));
+        res.put("uninstallProtection", buildProtectionMap(prefs));
         return res;
+    }
+
+    @Transactional
+    public Map<String, Object> protectionStatus(AppUser user) {
+        UserPreferences prefs = getOrCreatePrefs(user);
+        refreshExpiredProtection(prefs);
+        return buildProtectionMap(prefs);
+    }
+
+    @Transactional
+    public Map<String, Object> startUninstallProtection(AppUser user, int days) {
+        if (days < 1 || days > 365) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Protection duration must be from 1 to 365 days.");
+        }
+        UserPreferences prefs = getOrCreatePrefs(user);
+        refreshExpiredProtection(prefs);
+        if (isProtectionLocked(prefs)) {
+            throw new ApiException(HttpStatus.CONFLICT, "Uninstall protection is already locked.");
+        }
+        Instant now = Instant.now();
+        Map<String, Boolean> toggles = decodeBooleanMap(prefs.getTogglesJson());
+        toggles.put("uninstall", true);
+        prefs.setTogglesJson(encodeBooleanMap(toggles));
+        prefs.setUninstallProtectionStartedAt(now);
+        prefs.setUninstallProtectionExpiresAt(now.plus(days, ChronoUnit.DAYS));
+        prefs.setRuleVersion(Math.max(1L, prefs.getRuleVersion()) + 1L);
+        prefsRepo.save(prefs);
+        return buildProtectionMap(prefs);
+    }
+
+    private boolean isProtectionLocked(UserPreferences prefs) {
+        return prefs.getUninstallProtectionExpiresAt() != null
+                && prefs.getUninstallProtectionExpiresAt().isAfter(Instant.now());
+    }
+
+    private void refreshExpiredProtection(UserPreferences prefs) {
+        if (prefs.getUninstallProtectionExpiresAt() == null
+                || prefs.getUninstallProtectionExpiresAt().isAfter(Instant.now())) return;
+        Map<String, Boolean> toggles = decodeBooleanMap(prefs.getTogglesJson());
+        if (Boolean.TRUE.equals(toggles.get("uninstall"))) {
+            toggles.put("uninstall", false);
+            prefs.setTogglesJson(encodeBooleanMap(toggles));
+            prefs.setRuleVersion(Math.max(1L, prefs.getRuleVersion()) + 1L);
+            prefsRepo.save(prefs);
+        }
+    }
+
+    private Map<String, Object> buildProtectionMap(UserPreferences prefs) {
+        Instant started = prefs.getUninstallProtectionStartedAt();
+        Instant expires = prefs.getUninstallProtectionExpiresAt();
+        boolean active = expires != null && expires.isAfter(Instant.now());
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("active", active);
+        result.put("startedAt", started == null ? null : started.toString());
+        result.put("expiresAt", expires == null ? null : expires.toString());
+        result.put("remainingMillis", active ? Math.max(0, expires.toEpochMilli() - System.currentTimeMillis()) : 0);
+        result.put("backendSettingsLocked", active);
+        result.put("extensionRemovalEnforced", false);
+        result.put("managedPolicyRequired", true);
+        return result;
     }
 
     /**
@@ -553,6 +634,18 @@ public class MindfortService {
     public Map<String, Object> getDeviceRules(AppUser user) {
         UserPreferences prefs = getOrCreatePrefs(user);
         Map<String, Boolean> toggles = decodeBooleanMap(prefs.getTogglesJson());
+        List<BlockingSchedule> userSchedules = scheduleRepo.findByUserIdOrderByCreatedAtAsc(user.getId());
+        Set<String> scheduledCategories = new HashSet<>();
+        for (BlockingSchedule schedule : userSchedules) {
+            if (isScheduleActiveNow(schedule) && schedule.getCategories() != null) {
+                Arrays.stream(schedule.getCategories().split(","))
+                        .map(String::trim).filter(s -> !s.isEmpty()).forEach(scheduledCategories::add);
+            }
+        }
+        Map<String, List<String>> adultFeedRules = externalListService != null
+                && (Boolean.TRUE.equals(toggles.get("adult")) || scheduledCategories.contains("adult"))
+                ? externalListService.domainsForCategory("external_adult") : Map.of();
+        int adultFeedDomainCount = adultFeedRules.values().stream().mapToInt(List::size).sum();
         Map<String, Long> userCategoryCounts = new HashMap<>();
         for (BlockRule rule : ruleRepo.findByUserIdOrderByCreatedAtDesc(user.getId())) {
             if (rule.getListType() == BlockRule.ListType.BLOCK
@@ -572,6 +665,7 @@ public class MindfortService {
             category.put("builtInDomains", builtIn);
             category.put("builtInComplete", false);
             category.put("source", builtIn.isEmpty() ? "device-required" : "built-in best-effort");
+            if ("adult".equals(key)) category.put("feedDomainCount", adultFeedDomainCount);
             categories.put(key, category);
         }
 
@@ -605,6 +699,7 @@ public class MindfortService {
         res.put("lists", getLists(user));
         res.put("ruleDetails", ruleDetails(user));
         res.put("categoryDomains", CATEGORY_DOMAINS);
+        res.put("feedRules", adultFeedRules.isEmpty() ? Map.of() : Map.of("adult", adultFeedRules));
         res.put("categories", categories);
         res.put("schedules", getSchedules(user));
         res.put("focus", getActiveFocus(user));
@@ -911,6 +1006,14 @@ public class MindfortService {
         BlockingSchedule sched = scheduleRepo.findByIdAndUserId(id, user.getId())
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Schedule not found."));
 
+        UserPreferences protectionPrefs = getOrCreatePrefs(user);
+        refreshExpiredProtection(protectionPrefs);
+        if (isProtectionLocked(protectionPrefs) && sched.isEnabled()
+                && (body.containsKey("enabled") || body.containsKey("categories")
+                    || body.containsKey("startTime") || body.containsKey("endTime") || body.containsKey("daysOfWeek"))) {
+            authorizeProtectedDisable(user, protectionPrefs, "sched_" + id);
+        }
+
         if (body.containsKey("name")) {
             String name = String.valueOf(body.get("name")).trim();
             if (name.isEmpty() || name.length() > 60) {
@@ -946,6 +1049,11 @@ public class MindfortService {
     public void deleteSchedule(AppUser user, String id) {
         BlockingSchedule sched = scheduleRepo.findByIdAndUserId(id, user.getId())
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Schedule not found."));
+        UserPreferences prefs = getOrCreatePrefs(user);
+        refreshExpiredProtection(prefs);
+        if (isProtectionLocked(prefs) && sched.isEnabled()) {
+            authorizeProtectedDisable(user, prefs, "sched_" + id);
+        }
         scheduleRepo.delete(sched);
         bumpRuleVersion(user);
     }
@@ -1105,6 +1213,14 @@ public class MindfortService {
     }
 
     private void authorizeProtectedDisable(AppUser user, UserPreferences prefs, String featureKey) {
+        if (isProtectionLocked(prefs)) {
+            String key = user.getId() + ":" + featureKey;
+            Long grant = myselfGrants.remove(key);
+            if (grant != null && grant >= System.currentTimeMillis()) return;
+            throw new ApiException(HttpStatus.FORBIDDEN,
+                    "Uninstall protection is locked. Request partner authorization for this change.");
+        }
+        if ("uninstall".equals(featureKey)) return;
         String mode = prefs.getPartnerMode();
         if (mode == null || mode.isBlank()) return;
         String userFeature = user.getId() + ":" + featureKey;
@@ -1515,6 +1631,7 @@ public class MindfortService {
         res.put("partnerEmail", prefs.getPartnerEmail());
         res.put("pending", buildPendingMap(prefs));
         res.put("screen", buildScreenMap(prefs));
+        res.put("uninstallProtection", buildProtectionMap(prefs));
         res.put("schedules", getSchedules(user));
         res.put("focus", getActiveFocus(user));
         return res;
@@ -2209,35 +2326,103 @@ public class MindfortService {
             if (partnerEmail.equalsIgnoreCase(p.getPartnerEmail())) {
                 p.setPartnerEmail("");
                 if ("friend".equals(p.getPartnerMode())) p.setPartnerMode("");
+                p.setRuleVersion(Math.max(1L, p.getRuleVersion()) + 1L);
                 prefsRepo.save(p);
             }
         });
     }
 
+    @Transactional
+    public Map<String, Object> removeAccountabilityPartner(AppUser user) {
+        UserPreferences prefs = getOrCreatePrefs(user);
+        refreshExpiredProtection(prefs);
+        String partnerEmail = normalizeEmail(prefs.getPartnerEmail());
+        if (isProtectionLocked(prefs)) authorizeProtectedDisable(user, prefs, "partner");
+        if (partnerEmail.isBlank()) {
+            prefs.setPartnerMode("");
+            prefs.setPartnerEmail("");
+            prefs.setPendingFriendJson(null);
+            prefsRepo.save(prefs);
+            return Map.of("removed", true, "hadPartner", false);
+        }
+
+        AppUser partner = userRepo.findByEmail(partnerEmail).orElse(null);
+        if (partner != null) {
+            UserPreferences otherPrefs = prefsRepo.findById(partner.getId()).orElse(null);
+            if (otherPrefs != null && isProtectionLocked(otherPrefs)) {
+                throw new ApiException(HttpStatus.CONFLICT,
+                        "The partner has active protection. They must authorize relationship removal themselves.");
+            }
+            for (FriendInvitation invitation : friendRepo.findByStatus(FriendInvitation.Status.ACCEPTED)) {
+                boolean pair = (invitation.getInviter().getId().equals(user.getId())
+                        && invitation.getInvitee().getId().equals(partner.getId()))
+                        || (invitation.getInvitee().getId().equals(user.getId())
+                        && invitation.getInviter().getId().equals(partner.getId()));
+                if (pair) {
+                    invitation.setStatus(FriendInvitation.Status.REVOKED);
+                    invitation.setRespondedAt(Instant.now());
+                    friendRepo.save(invitation);
+                }
+            }
+            clearPartnerConfiguration(partner, user.getEmail());
+        }
+        for (EmailInvitation invitation : emailInviteRepo.findByInviterIdOrderByCreatedAtDesc(user.getId())) {
+            if (invitation.getInviteeEmail().equalsIgnoreCase(partnerEmail)
+                    && (invitation.getStatus() == EmailInvitation.Status.PENDING
+                        || invitation.getStatus() == EmailInvitation.Status.ACCEPTED)) {
+                invitation.setStatus(EmailInvitation.Status.REVOKED);
+                invitation.setRespondedAt(Instant.now());
+                emailInviteRepo.save(invitation);
+            }
+        }
+        for (EmailInvitation invitation : emailInviteRepo.findByInviteeEmailIgnoreCaseOrderByCreatedAtDesc(user.getEmail())) {
+            if (invitation.getInviter().getEmail().equalsIgnoreCase(partnerEmail)
+                    && (invitation.getStatus() == EmailInvitation.Status.PENDING
+                        || invitation.getStatus() == EmailInvitation.Status.ACCEPTED)) {
+                invitation.setStatus(EmailInvitation.Status.REVOKED);
+                invitation.setRespondedAt(Instant.now());
+                emailInviteRepo.save(invitation);
+            }
+        }
+        prefs.setPartnerMode("");
+        prefs.setPartnerEmail("");
+        prefs.setPendingFriendJson(null);
+        prefs.setRuleVersion(Math.max(1L, prefs.getRuleVersion()) + 1L);
+        prefsRepo.save(prefs);
+        myselfGrants.remove(user.getId() + ":partner");
+        return Map.of("removed", true, "hadPartner", true);
+    }
+
     // ---------- Trusted-friend approval requests (secure token flow) ----------
 
-    private AppUser trustedFriend(AppUser user) {
+    private String trustedFriendEmail(AppUser user) {
+        UserPreferences prefs = getOrCreatePrefs(user);
+        String configured = normalizeEmail(prefs.getPartnerEmail());
+        if (!"friend".equals(prefs.getPartnerMode()) || configured.isBlank()) {
+            throw new ApiException(HttpStatus.CONFLICT, "No accepted accountability partner is configured.");
+        }
         for (FriendInvitation inv : friendRepo.findByStatus(FriendInvitation.Status.ACCEPTED)) {
-            if (inv.getInviter().getId().equals(user.getId())) return inv.getInvitee();
-            if (inv.getInvitee().getId().equals(user.getId())) return inv.getInviter();
+            if (inv.getInviter().getId().equals(user.getId())
+                    && inv.getInvitee().getEmail().equalsIgnoreCase(configured)) return configured;
+            if (inv.getInvitee().getId().equals(user.getId())
+                    && inv.getInviter().getEmail().equalsIgnoreCase(configured)) return configured;
         }
         for (EmailInvitation inv : emailInviteRepo.findByInviterIdOrderByCreatedAtDesc(user.getId())) {
-            if (inv.getStatus() == EmailInvitation.Status.ACCEPTED) {
-                Optional<AppUser> account = userRepo.findByEmail(inv.getInviteeEmail());
-                if (account.isPresent()) return account.get();
-            }
+            if (inv.getStatus() == EmailInvitation.Status.ACCEPTED
+                    && inv.getInviteeEmail().equalsIgnoreCase(configured)) return configured;
         }
         for (EmailInvitation inv : emailInviteRepo
                 .findByInviteeEmailIgnoreCaseOrderByCreatedAtDesc(user.getEmail())) {
-            if (inv.getStatus() == EmailInvitation.Status.ACCEPTED) return inv.getInviter();
+            if (inv.getStatus() == EmailInvitation.Status.ACCEPTED
+                    && inv.getInviter().getEmail().equalsIgnoreCase(configured)) return configured;
         }
         throw new ApiException(HttpStatus.CONFLICT,
-                "No connected trusted friend. Connect one first via the Friends section.");
+                "The configured Accountability Partner has not accepted the invitation.");
     }
 
     @Transactional
     public Map<String, Object> requestApproval(AppUser requester, String featureLabel, String featureKey) {
-        AppUser approver = trustedFriend(requester);
+        String approverEmail = trustedFriendEmail(requester);
         String label = featureLabel == null ? "" : featureLabel.trim();
         if (label.isEmpty() || label.length() > MAX_LABEL_LENGTH) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid feature label.");
@@ -2268,7 +2453,11 @@ public class MindfortService {
         String token = generateResetToken();
         ApprovalRequest req = new ApprovalRequest();
         req.setRequesterId(requester.getId());
-        req.setApproverId(approver.getId());
+        // Older H2 schemas may still have the former approver_id NOT NULL constraint;
+        // retain insert compatibility for email-only partners without storing raw email.
+        req.setApproverId(userRepo.findByEmail(approverEmail).map(AppUser::getId)
+                .orElseGet(() -> "email:" + hashResetToken("approver:" + approverEmail)));
+        req.setApproverEmail(approverEmail);
         req.setFeatureLabel(label);
         req.setFeatureKey(key);
         req.setTokenHash(hashResetToken(token));
@@ -2276,15 +2465,16 @@ public class MindfortService {
         approvalRepo.save(req);
 
         String link = publicBaseUrl.replaceAll("/+$", "")
-                + "/api/accountability/approve/info?token=" + token;
-        try {
-            emailService.sendApprovalRequestEmail(approver.getEmail(), requester.getEmail(), label, link);
-        } catch (Exception ignored) { }
+                + "/api/accountability/approve/action?token=" + token;
+        if (!emailService.sendApprovalRequestEmail(approverEmail, requester.getEmail(), label, link)) {
+            throw new ApiException(HttpStatus.BAD_GATEWAY,
+                    "Authorization email was not accepted by the SMTP service.");
+        }
 
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("pending", true);
         res.put("expiresAt", req.getExpiresAt().toString());
-        res.put("message", "Approval request sent to your trusted friend (" + approver.getEmail() + ").");
+        res.put("message", "Approval request sent to your trusted friend (" + approverEmail + ").");
         return res;
     }
 
@@ -2335,7 +2525,11 @@ public class MindfortService {
         }
         AppUser requester = userRepo.findById(req.getRequesterId())
                 .orElseThrow(() -> new ApiException(HttpStatus.GONE, "Request no longer valid."));
-        trustedFriend(requester);
+        String configuredPartnerEmail = trustedFriendEmail(requester);
+        if (req.getApproverEmail() == null
+                || !req.getApproverEmail().equalsIgnoreCase(configuredPartnerEmail)) {
+            throw new ApiException(HttpStatus.FORBIDDEN, "This authorization is no longer for the active partner.");
+        }
         req.setStatus(approve ? ApprovalRequest.Status.APPROVED : ApprovalRequest.Status.REJECTED);
         req.setRespondedAt(Instant.now());
         approvalRepo.save(req);

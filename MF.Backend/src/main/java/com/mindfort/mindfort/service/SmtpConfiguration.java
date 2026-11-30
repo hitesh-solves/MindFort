@@ -42,15 +42,33 @@ public class SmtpConfiguration {
     @Value("${spring.mail.properties.mail.smtp.starttls.required:true}")
     private boolean startTlsRequired = true;
 
+    @Value("${spring.mail.properties.mail.smtp.ssl.enable:false}")
+    private boolean sslEnabled;
+
     public SmtpConfiguration(@Autowired(required = false) JavaMailSender mailSender) {
         this.mailSender = mailSender;
     }
 
     @PostConstruct
-    void normalizeGmailAppPasswordForDelivery() {
-        if ("smtp.gmail.com".equalsIgnoreCase(host == null ? "" : host.trim())
-                && mailSender instanceof org.springframework.mail.javamail.JavaMailSenderImpl impl) {
-            impl.setPassword(normalizedPassword());
+    void configureMailSender() {
+        if (mailSender instanceof org.springframework.mail.javamail.JavaMailSenderImpl impl) {
+            if ("smtp.gmail.com".equalsIgnoreCase(host == null ? "" : host.trim())) {
+                impl.setPassword(normalizedPassword());
+            }
+            java.util.Properties properties = impl.getJavaMailProperties();
+            if (port == 465) {
+                properties.setProperty("mail.smtp.ssl.enable", "true");
+                properties.setProperty("mail.smtp.starttls.enable", "false");
+                properties.setProperty("mail.smtp.starttls.required", "false");
+            } else if (port == 587) {
+                properties.setProperty("mail.smtp.ssl.enable", "false");
+                properties.setProperty("mail.smtp.starttls.enable", "true");
+                properties.setProperty("mail.smtp.starttls.required", "true");
+            } else if (sslEnabled) {
+                properties.setProperty("mail.smtp.ssl.enable", "true");
+                properties.setProperty("mail.smtp.starttls.enable", "false");
+                properties.setProperty("mail.smtp.starttls.required", "false");
+            }
         }
     }
 
@@ -81,7 +99,9 @@ public class SmtpConfiguration {
         } else if (!isBlank(username) && !from.trim().equalsIgnoreCase(username.trim())) {
             missing.add("MINDFORT_MAIL_FROM must match SMTP_USER");
         }
-        if (!startTlsEnabled || !startTlsRequired) {
+        boolean implicitSsl = port == 465 || (port != 587 && sslEnabled);
+        boolean startTls = port == 587 || (!implicitSsl && startTlsEnabled && startTlsRequired);
+        if (!implicitSsl && !startTls) {
             missing.add("SMTP_STARTTLS_REQUIRED must be true");
         }
         return List.copyOf(missing);

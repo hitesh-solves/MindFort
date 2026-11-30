@@ -16,8 +16,11 @@ public class ApprovalRequest {
     @Column(name = "requester_id", nullable = false, length = 36)
     private String requesterId;
 
-    @Column(name = "approver_id", nullable = false, length = 36)
+    @Column(name = "approver_id", length = 36)
     private String approverId;
+
+    @Column(name = "approver_email", length = 320)
+    private String approverEmail;
 
     @Column(nullable = false, length = 120)
     private String featureLabel;
@@ -47,6 +50,8 @@ public class ApprovalRequest {
     public void setRequesterId(String requesterId) { this.requesterId = requesterId; }
     public String getApproverId() { return approverId; }
     public void setApproverId(String approverId) { this.approverId = approverId; }
+    public String getApproverEmail() { return approverEmail; }
+    public void setApproverEmail(String approverEmail) { this.approverEmail = approverEmail; }
     public String getFeatureLabel() { return featureLabel; }
     public void setFeatureLabel(String featureLabel) { this.featureLabel = featureLabel; }
     public String getFeatureKey() { return featureKey; }

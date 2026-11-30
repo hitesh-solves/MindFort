@@ -13,6 +13,10 @@
   "host_permissions": [
     "<all_urls>"
   ],
+  "web_accessible_resources": [{
+    "resources": ["blocked.html"],
+    "matches": ["<all_urls>"]
+  }],
   "background": {
     "service_worker": "background.js"
   },
@@ -27,8 +31,34 @@
   "content_scripts": [
     {
       "matches": [
-        "*://www.google.com/search*",
-        "*://google.com/search*",
+        "*://*.google.com/*",
+        "*://*.google.co.in/*",
+        "*://*.google.co.uk/*",
+        "*://*.google.ca/*",
+        "*://*.google.com.au/*",
+        "*://*.google.co.nz/*",
+        "*://*.google.co.jp/*",
+        "*://*.google.co.kr/*",
+        "*://*.google.com.br/*",
+        "*://*.google.com.mx/*",
+        "*://*.google.com.sg/*",
+        "*://*.google.com.hk/*",
+        "*://*.google.co.za/*",
+        "*://*.google.co.id/*",
+        "*://*.google.com.tr/*",
+        "*://*.google.com.ar/*",
+        "*://*.google.com.tw/*",
+        "*://*.google.com.pk/*",
+        "*://*.google.com.vn/*",
+        "*://*.google.de/*",
+        "*://*.google.fr/*",
+        "*://*.google.it/*",
+        "*://*.google.es/*",
+        "*://*.google.nl/*",
+        "*://*.google.ch/*",
+        "*://*.google.se/*",
+        "*://*.google.pl/*",
+        "*://*.google.com/search*",
         "*://www.bing.com/search*",
         "*://bing.com/search*",
         "*://duckduckgo.com/*",
@@ -48,6 +78,16 @@
       "js": [
         "shorts.js"
       ],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["*://web.whatsapp.com/*", "*://whatsapp.com/*", "*://www.whatsapp.com/*"],
+      "js": ["whatsapp.js"],
+      "run_at": "document_start"
+    },
+    {
+      "matches": ["*://web.telegram.org/*", "*://webk.telegram.org/*", "*://webz.telegram.org/*"],
+      "js": ["telegram.js"],
       "run_at": "document_idle"
     }
   ]

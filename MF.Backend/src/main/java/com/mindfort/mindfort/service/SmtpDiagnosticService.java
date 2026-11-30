@@ -140,7 +140,23 @@ public class SmtpDiagnosticService {
     }
 
     private static String safeErrorClass(Exception exception) {
-        String name = exception.getClass().getSimpleName();
+        java.util.ArrayDeque<Throwable> pending = new java.util.ArrayDeque<>();
+        java.util.Set<Throwable> seen = java.util.Collections.newSetFromMap(new java.util.IdentityHashMap<>());
+        pending.add(exception);
+        Throwable deepest = exception;
+        int visited = 0;
+        while (!pending.isEmpty() && visited++ < 32) {
+            Throwable current = pending.removeFirst();
+            if (!seen.add(current)) continue;
+            deepest = current;
+            if (current.getCause() != null) pending.addLast(current.getCause());
+            if (current instanceof jakarta.mail.MessagingException mailException
+                    && mailException.getNextException() != null) {
+                pending.addLast(mailException.getNextException());
+            }
+            for (Throwable suppressed : current.getSuppressed()) pending.addLast(suppressed);
+        }
+        String name = deepest.getClass().getSimpleName();
         return name.length() > MAX_ERROR_CLASS_LENGTH
                 ? name.substring(0, MAX_ERROR_CLASS_LENGTH)
                 : name;
