@@ -198,7 +198,10 @@
     return days ? `${days}d ${hours}h` : hours ? `${hours}h ${minutes%60}m` : `${minutes}m`;
   }
   async function gate(label, key){
-    if(state.uninstallProtection && state.uninstallProtection.active){
+    // Protection only gates when a partner is actually configured — otherwise
+    // the user would be permanently locked out of their own settings.
+    if(state.uninstallProtection && state.uninstallProtection.active
+        && String(state.partnerEmail||'').trim()){
       return gateFriend(label,key);
     }
     switch(state.partnerMode){
@@ -435,7 +438,7 @@
           }catch(e){toast(e.message||'The partner could not be removed.');}
           finally{remove.disabled=false;}
         };
-        box.append(remove);
+        row.append(remove);
       }
     }
     if(!current||current.status==='rejected'){
@@ -564,6 +567,15 @@
       state.toggles.uninstall=false;
       if(!(await saveToServer())){state.toggles.uninstall=previous;renderBlocking();return;}
       partnerApprovalStatus='none'; renderBlocking(); toast('Protection was disabled with authorization.');
+      return;
+    }
+    // Uninstall protection requires a configured accountability partner —
+    // otherwise disabling protected settings could never be authorized.
+    if(!String(state.partnerEmail||'').trim()){
+      const setup = await ask({title:'Accountability Partner required',
+        body:'Uninstall Protection needs an Accountability Partner so protected settings can only be changed with their approval.\n\nSet one up first under Accountability Partner → Friend.',
+        ok:'Open partner settings', cancelText:'Cancel'});
+      if(setup !== null){ setPartnerOpen(true); $('partnerCard')?.scrollIntoView({behavior:'smooth'}); }
       return;
     }
     let choice=await ask({title:'Lock your protection',body:'How many days do you want to lock your protection?',ok:'Next',select:[
