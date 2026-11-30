@@ -22,8 +22,32 @@ function installTelegramSearchGuard(api, doc, win) {
     } catch (_) { resolve(false); }
   });
 
+function isTelegramSearchInput(el) {
+  if (!el || el.tagName !== 'INPUT') return false;
+  const ph = (el.getAttribute('placeholder') || '').toLowerCase();
+  return /search/.test(ph);
+}
+
+function inspectSearchInputs(enabled) {
+  documentRef.querySelectorAll('input').forEach(el => {
+    if (!isTelegramSearchInput(el)) return;
+    if (enabled) {
+      el.setAttribute('aria-disabled', 'true');
+      el.dataset.mfTelegramSearchBlocked = '1';
+      el.style.pointerEvents = 'none';
+      el.style.opacity = '.48';
+    } else if (el.dataset.mfTelegramSearchBlocked) {
+      el.removeAttribute('aria-disabled');
+      delete el.dataset.mfTelegramSearchBlocked;
+      el.style.pointerEvents = '';
+      el.style.opacity = '';
+    }
+  });
+}
+
   const inspect = async () => {
     const enabled = await readToggle();
+    inspectSearchInputs(enabled);
     documentRef.querySelectorAll('button,[role="button"],[role="tab"],a,[role="option"]').forEach(el => {
       const label = el.getAttribute('aria-label') || el.innerText || el.textContent || '';
       if (!isTelegramDiscoveryLabel(label)) return;
@@ -44,9 +68,13 @@ function installTelegramSearchGuard(api, doc, win) {
   documentRef.addEventListener('click', async event => {
     const el = event.target?.closest?.('button,[role="button"],[role="tab"],a,[role="option"]');
     const label = el?.getAttribute('aria-label') || el?.innerText || el?.textContent || '';
-    if (!isTelegramDiscoveryLabel(label) || !(await readToggle())) return;
+    if ((!isTelegramDiscoveryLabel(label) && !isTelegramSearchInput(el)) || !(await readToggle())) return;
     event.preventDefault();
     event.stopImmediatePropagation();
+  }, true);
+  documentRef.addEventListener('focusin', async event => {
+    if (!isTelegramSearchInput(event.target) || !(await readToggle())) return;
+    event.target.blur();
   }, true);
   const observer = new MutationObserver(() => inspect());
   observer.observe(documentRef.documentElement, {subtree:true, childList:true, attributes:true});

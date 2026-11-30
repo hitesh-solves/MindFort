@@ -101,7 +101,33 @@ function allSearchUrl(value) {
   return u.href;
 }
 
+// Hide inline image/video result packs embedded in the regular SERP
+// (Google's "Videos"/"Images" sections, video thumbnails, Bing/DDG packs).
+function hideMediaSections(enabled) {
+  document.querySelectorAll('[data-mf-media-hidden]').forEach(e => {
+    e.style.display = ''; e.removeAttribute('data-mf-media-hidden');
+  });
+  if (!enabled) return;
+  const mark = el => { el.style.display = 'none'; el.setAttribute('data-mf-media-hidden','1'); };
+  // known pack containers
+  document.querySelectorAll(
+    '.kpBlpc, .LbIa7b, .C7VSbd, .PgXD9c, .U26fgb, .v5yQqb, .hlAowd'
+  ).forEach(mark);
+  // section headings literally labelled Images / Videos -> hide their section
+  document.querySelectorAll('h3, [role="heading"], div[aria-level]').forEach(h => {
+    const t = (h.innerText || h.textContent || '').trim().toLowerCase();
+    if (t !== 'images' && t !== 'videos' && t !== 'images & videos') return;
+    const section = h.closest('div[data-hveid], section, [data-async-context], .MjjYud, .Wt5Tfe')
+      || h.parentElement?.parentElement?.parentElement;
+    if (section) mark(section);
+  });
+  // links that are clearly video results (YouTube watch, Google video redirect)
+  document.querySelectorAll('a[href*="youtube.com/watch"], a[href*="youtu.be/"], a[href*="/url?q=http%3A%2F%2Fvideo"]')
+    .forEach(a => { const el = ancestorToHide(a); if (el && el.offsetParent !== null) mark(el); });
+}
+
 function updateMediaTabs(enabled) {
+  hideMediaSections(enabled);
   const sels=['a[href*="tbm=isch"]','a[href*="tbm=vid"]','a[href*="udm=2"]','a[href*="udm=7"]','a[href*="udm=vid"]',
     'a[href*="bing.com/images"]','a[href*="bing.com/videos"]','a[href*="ia=images"]','a[href*="ia=videos"]',
     'a[href*="search/images"]','a[href*="search/video"]','a[href*="search/videos"]'];
