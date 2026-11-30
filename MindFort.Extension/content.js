@@ -16,6 +16,23 @@ function loadRules() {
 function hostOf(url) { try { return new URL(url).hostname.toLowerCase(); } catch(e){ return ''; } }
 function domainMatch(rule, host) { return host === rule || host.endsWith('.' + rule); }
 
+// Domains whose links are hidden from search results when the matching
+// toggle is on. tgsearch has no DNR host blocks by design (chats must stay
+// reachable) — this only filters SERP results, never the sites themselves.
+const TGSEARCH_HOSTS = ['t.me', 'telegram.me', 'telegram.org', 'telegram.dog', 'telegra.ph'];
+const VIDEO_HOSTS = ['youtube.com', 'youtu.be', 'video.google.com', 'vimeo.com', 'dailymotion.com', 'twitch.tv'];
+function hostInList(host, list) { return list.some(d => host === d || host.endsWith('.' + d)); }
+function isTelegramResult(url) {
+  const h = hostOf(url);
+  return hostInList(h, TGSEARCH_HOSTS) || /(^|\.)t\.me$/.test(h);
+}
+function isVideoResult(url) {
+  const h = hostOf(url);
+  if (hostInList(h, VIDEO_HOSTS)) return true;
+  try { const u = new URL(url); if (u.pathname === '/watch' && h.includes('youtube')) return true; } catch(_) {}
+  return mediaSearchKind(url) === 'videos';
+}
+
 function urlBlocked(payload, url) {
   const host = hostOf(url), u = url.toLowerCase();
   const rules = (payload.ruleDetails || []).filter(r => r.enabled !== false &&
@@ -167,7 +184,9 @@ async function filter() {
     let target = a.href;
     // Google redirect links: /url?q=... or data-ved — use href attribute first
     const m = target.match(/[?&]q=([^&]+)/); if (m) target = decodeURIComponent(m[1]);
-    if (urlBlocked(payload, target)) {
+    const tgOn = payload.toggles && payload.toggles.tgsearch === true;
+    const mediaOn = payload.toggles && payload.toggles.media === true;
+    if ((tgOn && isTelegramResult(target)) || (mediaOn && isVideoResult(target)) || urlBlocked(payload, target)) {
       const el = ancestorToHide(a);
       el.style.display = 'none';
       hidden++;
