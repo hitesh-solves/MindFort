@@ -124,3 +124,52 @@ Stages follow the requested 8-stage execution strategy.
 
 - Live SMTP delivery to a real partner inbox — no SMTP credentials in the repo.
 - Real Chrome / Incognito behaviour — no Node.js and no browser automation; needs manual load.
+
+---
+
+# Session 3 — Fix Accountability Partner status API (HTTP 500)
+
+## Status
+
+| Stage | Scope | Status |
+|-------|-------|--------|
+| 1 | Reproduce + root-cause the 500 | Done (verified) |
+| 2 | Backend fix + DB compatibility | Done |
+| 3 | Frontend error/loading handling | Done |
+| 4 | Scenario testing (10) + full suite | Done |
+| 5 | Commit + report | Done |
+
+## Root cause found
+
+- **`Could not load Accountability Partner status (500)`** — Hibernate `ddl-auto=update` cannot
+  `ALTER TABLE ... ADD COLUMN c BIGINT NOT NULL` (no default) on a table that already has rows; H2
+  rejects it with error **23502**. Hibernate logs the failure and **still starts**, leaving
+  `user_preferences.rule_version` / `uninstall_disable_wait_minutes` unmapped. Every read then emits
+  `select ... up1_0.rule_version ...` against a non-existent column →
+  `JdbcSQLSyntaxErrorException: Column "UP1_0.RULE_VERSION" not found [42122-240]` →
+  `InvalidDataAccessResourceUsageException` → `GlobalExceptionHandler` → `500 {"error":"Internal server error."}`.
+- It surfaced in the Accountability Partner section because `loadFriends()` first calls
+  `GET /api/user/data` (which reads prefs), and `GET /accountability/partner/removal-status` also reads prefs.
+
+## Changes
+
+- `config/SchemaStatusMigration.java` — added `REQUIRED_COLUMNS` + `ensureColumn()/tableExists()`; adds the
+  missing NOT NULL columns **with an explicit DEFAULT** so the ALTER succeeds and existing rows are
+  backfilled (idempotent, no data deleted).
+- `src/test/.../SchemaMigrationTests.java` (new) — reproduces the drift on an in-memory H2 DB and proves
+  the repair + idempotency.
+- `MindFort/js/app.js` (+ mirrored `static/js/app.js`) — first-load "Loading Accountability Partner status…"
+  state; existing real-error path retained (does not hide 500s).
+
+## Verification
+
+- Reproduced on a deliberately-drifted copy of the real DB (via `DB_URL`): `GET /api/user/data` → 500.
+  After the fix: same DB self-heals at startup (`Added missing column user_preferences.rule_version ...`)
+  and the endpoint → 200. Drift copy deleted; live DB untouched.
+- `mvnw.cmd test`: **67 tests, 0 failures** (exit 0), includes `SchemaMigrationTests`.
+- Live scenarios (all 200): no partner, pending invitation, accepted, rejected, removed, removal-pending,
+  historical rows, re-add after removal, refresh, logout/login.
+
+## Commit
+
+- `2f5afdb` Fix Accountability Partner status 500: backfill NOT NULL user_preferences columns at startup
