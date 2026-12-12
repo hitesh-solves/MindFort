@@ -29,6 +29,14 @@ import java.util.Locale;
  * <p>This runner converts those legacy enum columns to plain {@code VARCHAR} once, keeping
  * every existing row (no data is deleted). New databases never create enum columns because
  * the entities pin {@code columnDefinition = "varchar(32)"}.
+ *
+ * <p>It also backfills columns that {@code ddl-auto=update} cannot add: Hibernate emits
+ * {@code ALTER TABLE ... ADD COLUMN c BIGINT NOT NULL} with no default, and H2 rejects a
+ * NOT NULL column on a table that already has rows (error 23502). Hibernate logs that failure
+ * and keeps starting, so the field is silently unmapped and every read of the entity then
+ * fails with {@code JdbcSQLSyntaxErrorException: Column "..." not found} (HTTP 500). Adding
+ * those columns here with an explicit DEFAULT makes the alter succeed and backfills existing
+ * rows, so the table converges without deleting data.
  */
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE)
@@ -43,6 +51,16 @@ public class SchemaStatusMigration implements ApplicationRunner {
             new String[]{"approval_requests", "status"}
     );
 
+    /**
+     * (table, column, column definition) triples for columns Hibernate cannot add on an
+     * existing table because they are NOT NULL without a default. The DEFAULT both lets the
+     * ALTER succeed and backfills pre-existing rows with a safe value.
+     */
+    private static final List<String[]> REQUIRED_COLUMNS = List.of(
+            new String[]{"user_preferences", "rule_version", "BIGINT DEFAULT 1 NOT NULL"},
+            new String[]{"user_preferences", "uninstall_disable_wait_minutes", "INT DEFAULT 1440 NOT NULL"}
+    );
+
     private final JdbcTemplate jdbc;
 
     public SchemaStatusMigration(DataSource dataSource) {
@@ -53,6 +71,35 @@ public class SchemaStatusMigration implements ApplicationRunner {
     public void run(ApplicationArguments args) {
         for (String[] target : TARGET_COLUMNS) {
             migrate(target[0], target[1]);
+        }
+        for (String[] column : REQUIRED_COLUMNS) {
+            ensureColumn(column[0], column[1], column[2]);
+        }
+    }
+
+    private void ensureColumn(String table, String column, String definition) {
+        if (!tableExists(table) || currentDataType(table, column) != null) {
+            return;
+        }
+        try {
+            jdbc.execute("ALTER TABLE " + table + " ADD COLUMN " + column + " " + definition);
+            log.warn("[MindFort Schema] Added missing column {}.{} ({}); existing rows were "
+                    + "backfilled with the default value. Data was preserved.", table, column, definition);
+        } catch (Exception ex) {
+            log.error("[MindFort Schema] Could not add missing column {}.{} ({}). Reads of this "
+                    + "entity will fail until the column exists.", table, column, ex.getClass().getSimpleName());
+        }
+    }
+
+    private boolean tableExists(String table) {
+        try {
+            Integer count = jdbc.queryForObject(
+                    "SELECT COUNT(*) FROM INFORMATION_SCHEMA.TABLES WHERE UPPER(TABLE_NAME) = UPPER(?)",
+                    Integer.class, table);
+            return count != null && count > 0;
+        } catch (Exception ex) {
+            log.debug("[MindFort Schema] Could not check existence of table {} ({})", table, ex.getClass().getSimpleName());
+            return false;
         }
     }
 

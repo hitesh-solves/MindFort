@@ -331,6 +331,9 @@
     const box = $('friendsBox'); if(!box || loadingFriends) return;
     if(!isApiAuthed()){ friendsData = null; renderFriends(); return; }
     loadingFriends = true;
+    // Show a loading state only on the very first fetch (or after an error cleared the
+    // box). The 7s poll reuses loadFriends, so a blanket message here would flicker.
+    if(!box.childElementCount && !friendsData) box.textContent = 'Loading Accountability Partner status…';
     try{
       const prevMode = state.partnerMode, prevEmail = state.partnerEmail;
       const remote = await MFAuth.request('/user/data', 'GET');
