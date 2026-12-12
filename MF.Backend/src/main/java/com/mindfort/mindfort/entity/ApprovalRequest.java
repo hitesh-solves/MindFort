@@ -7,7 +7,14 @@ import java.time.Instant;
 @Table(name = "approval_requests")
 public class ApprovalRequest {
 
-    public enum Status { PENDING, APPROVED, REJECTED, CONSUMED, EXPIRED }
+    /**
+     * Approval lifecycle. CONSUMED is a legacy alias for EXECUTED (kept so old rows still
+     * read correctly). Nothing is executed while PENDING; only APPROVED rows may run, once.
+     */
+    public enum Status { PENDING, APPROVED, REJECTED, CONSUMED, EXPIRED, EXECUTED, FAILED }
+
+    /** What the requester is asking permission to do. Action- and resource-specific. */
+    public enum Action { UNINSTALL_DISABLE, PARTNER_REMOVE, BLOCKLIST_DELETE, FEATURE_DISABLE }
 
     @Id
     @Column(length = 36)
@@ -28,11 +35,27 @@ public class ApprovalRequest {
     @Column(length = 60)
     private String featureKey;
 
+    /** Snapshot of the requester's email so an audit trail survives account changes. */
+    @Column(name = "requester_email", length = 320)
+    private String requesterEmail;
+
+    /** The specific action this approval authorizes. */
+    @Enumerated(EnumType.STRING)
+    @Column(name = "action_type", length = 32, columnDefinition = "varchar(32)")
+    private Action actionType;
+
+    /** The exact resource the action applies to (rule id, blocklist value, partner email). */
+    @Column(name = "target_resource_id", length = 128)
+    private String targetResourceId;
+
+    @Column(name = "target_resource_type", length = 40)
+    private String targetResourceType;
+
     @Column(name = "token_hash", nullable = false, length = 128)
     private String tokenHash;
 
     @Enumerated(EnumType.STRING)
-    @Column(nullable = false, length = 16)
+    @Column(nullable = false, length = 32, columnDefinition = "varchar(32)")
     private Status status = Status.PENDING;
 
     @Column(nullable = false)
@@ -43,6 +66,14 @@ public class ApprovalRequest {
 
     @Column
     private Instant respondedAt;
+
+    /** When the approved action actually ran (audit trail). */
+    @Column
+    private Instant executedAt;
+
+    /** Non-sensitive reason recorded when an approved action fails (audit trail). */
+    @Column(name = "failure_reason", length = 200)
+    private String failureReason;
 
     public String getId() { return id; }
     public void setId(String id) { this.id = id; }
@@ -56,6 +87,18 @@ public class ApprovalRequest {
     public void setFeatureLabel(String featureLabel) { this.featureLabel = featureLabel; }
     public String getFeatureKey() { return featureKey; }
     public void setFeatureKey(String featureKey) { this.featureKey = featureKey; }
+    public String getRequesterEmail() { return requesterEmail; }
+    public void setRequesterEmail(String requesterEmail) { this.requesterEmail = requesterEmail; }
+    public Action getActionType() { return actionType; }
+    public void setActionType(Action actionType) { this.actionType = actionType; }
+    public String getTargetResourceId() { return targetResourceId; }
+    public void setTargetResourceId(String targetResourceId) { this.targetResourceId = targetResourceId; }
+    public String getTargetResourceType() { return targetResourceType; }
+    public void setTargetResourceType(String targetResourceType) { this.targetResourceType = targetResourceType; }
+    public Instant getExecutedAt() { return executedAt; }
+    public void setExecutedAt(Instant executedAt) { this.executedAt = executedAt; }
+    public String getFailureReason() { return failureReason; }
+    public void setFailureReason(String failureReason) { this.failureReason = failureReason; }
     public String getTokenHash() { return tokenHash; }
     public void setTokenHash(String tokenHash) { this.tokenHash = tokenHash; }
     public Status getStatus() { return status; }

@@ -87,9 +87,44 @@ public class MindfortController {
         return service.startUninstallProtection(requireUser(auth), days);
     }
 
+    /** Overview of the mode-dependent Uninstall Protection disable process. */
+    @GetMapping("/protection/disable/status")
+    public Map<String, Object> uninstallDisableStatus(Authentication auth) {
+        return service.uninstallDisableStatus(requireUser(auth));
+    }
+
+    /** Begin disabling Uninstall Protection (approval request or randomized confirmation). */
+    @PostMapping("/protection/disable/request")
+    public Map<String, Object> startUninstallDisable(Authentication auth) {
+        return service.startUninstallDisable(requireUser(auth));
+    }
+
+    /** Complete the Myself-mode confirmation. The waiting period is enforced server-side. */
+    @PostMapping("/protection/disable/confirm")
+    public Map<String, Object> confirmUninstallDisable(Authentication auth,
+            @RequestBody Map<String, Object> body) {
+        String phrase = body.get("phrase") == null ? null : String.valueOf(body.get("phrase"));
+        return service.confirmUninstallDisable(requireUser(auth), phrase);
+    }
+
     @DeleteMapping("/accountability/partner")
     public Map<String, Object> removeAccountabilityPartner(Authentication auth) {
         return service.removeAccountabilityPartner(requireUser(auth));
+    }
+
+    /** Owner-visible status of the pending Accountability-Partner removal request. */
+    @GetMapping("/accountability/partner/removal-status")
+    public Map<String, Object> partnerRemovalStatus(Authentication auth) {
+        return service.partnerRemovalStatus(requireUser(auth));
+    }
+
+    /**
+     * Documented recovery path for an inaccessible partner. Only works when Uninstall
+     * Protection is inactive, and is audit-logged.
+     */
+    @PostMapping("/accountability/partner/recovery")
+    public Map<String, Object> recoverAccountabilityPartner(Authentication auth) {
+        return service.recoverAccountabilityPartner(requireUser(auth));
     }
 
     @GetMapping("/settings")
@@ -318,12 +353,20 @@ public class MindfortController {
         }
         try {
             Map<String, Object> result = service.respondToApproval(token, "approve".equalsIgnoreCase(decision));
-            String status = "approved".equals(result.get("decision")) ? "Accepted" : "Rejected";
+            boolean approved = "approved".equals(result.get("decision"));
+            boolean executed = Boolean.TRUE.equals(result.get("executed"));
+            String heading = approved ? (executed ? "Approved and applied" : "Approved") : "Rejected";
+            String detail = approved
+                    ? (executed
+                        ? "The requested change has been applied on the requester's account."
+                        : "Your approval was recorded, but the change could not be applied automatically.")
+                    : "The requested change was not made. The requester's settings are unchanged.";
             String body = "<!doctype html><html lang='en'><meta charset='utf-8'>"
                     + "<meta name='viewport' content='width=device-width,initial-scale=1'>"
                     + "<title>MindFort approval updated</title><body style='font:16px Arial,sans-serif;color:#28313b;background:#f6f7f9;padding:32px'>"
                     + "<main style='max-width:520px;margin:8vh auto;background:#fff;padding:32px;border-radius:14px'>"
-                    + "<h1 style='color:#ef5b4e'>Request " + status + "</h1><p>Your response was recorded for this request only.</p></main></body></html>";
+                    + "<h1 style='color:#ef5b4e'>Request " + heading + "</h1><p>" + detail
+                    + " This response was recorded for this one request only.</p></main></body></html>";
             return safeInviteHtml(body);
         } catch (ApiException ex) {
             return htmlError(ex.getStatus(), "MindFort approval request", ex.getMessage());

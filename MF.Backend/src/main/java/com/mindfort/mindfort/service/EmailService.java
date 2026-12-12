@@ -97,18 +97,35 @@ public class EmailService {
 
     public boolean sendApprovalRequestEmail(String approverEmail, String requesterEmail,
                                             String featureLabel, String link) {
-        String text = requesterEmail + " is asking for your approval to turn off \"" + featureLabel
-                + "\" in MindFort.\n\nReview and choose an action:\n\nAccept: " + link + "&decision=approve"
-                + "\nReject: " + link + "&decision=reject"
-                + "\n\nThis link expires in 24 hours and can only be used once.";
+        return sendApprovalRequestEmail(approverEmail, requesterEmail, featureLabel, link, "Accept", "Reject");
+    }
+
+    /**
+     * Action-specific approval email. The button labels describe the exact action the
+     * partner is authorizing ("Grant Access", "Approve Removal", "Approve Deletion"), so a
+     * partner can never mistake one request for another. The decision is only recorded on
+     * the confirmation page, never by opening the link.
+     */
+    public boolean sendApprovalRequestEmail(String approverEmail, String requesterEmail,
+                                            String featureLabel, String link,
+                                            String approveLabel, String rejectLabel) {
+        String text = requesterEmail + " is requesting your permission: " + featureLabel
+                + ".  (MindFort Accountability Partner)\n\nReview and choose an action:\n\n"
+                + approveLabel + ": " + link + "&decision=approve\n"
+                + rejectLabel + ": " + link + "&decision=reject"
+                + "\n\nOpening a link only shows a confirmation page; the decision is recorded after you submit it. "
+                + "This link expires in 24 hours and can only be used once.";
         String accept = htmlEscape(link + "&decision=approve");
         String reject = htmlEscape(link + "&decision=reject");
         String html = "<div style='font-family:Arial,sans-serif;color:#28313b;max-width:560px;margin:auto'>"
                 + "<h2 style='color:#ef5b4e'>MindFort authorization request</h2><p><strong>"
-                + htmlEscape(requesterEmail) + "</strong> asked to turn off <strong>" + htmlEscape(featureLabel)
-                + "</strong>.</p><p>Choose an action. The confirmation page records the decision only after you submit it.</p>"
-                + "<p style='margin:28px 0'><a href='" + accept + "' style='background:#ef5b4e;color:#fff;padding:12px 22px;border-radius:7px;text-decoration:none;margin-right:10px'>Accept</a>"
-                + "<a href='" + reject + "' style='background:#f1f2f4;color:#303943;padding:12px 22px;border-radius:7px;text-decoration:none'>Reject</a></p>"
+                + htmlEscape(requesterEmail) + "</strong> is requesting your permission: <strong>"
+                + htmlEscape(featureLabel) + "</strong>.</p>"
+                + "<p>Choose an action. The confirmation page records the decision only after you submit it.</p>"
+                + "<p style='margin:28px 0'><a href='" + accept + "' style='background:#ef5b4e;color:#fff;padding:12px 22px;border-radius:7px;text-decoration:none;margin-right:10px'>"
+                + htmlEscape(approveLabel) + "</a>"
+                + "<a href='" + reject + "' style='background:#f1f2f4;color:#303943;padding:12px 22px;border-radius:7px;text-decoration:none'>"
+                + htmlEscape(rejectLabel) + "</a></p>"
                 + "<p>This request expires in 24 hours and can be used once.</p></div>";
         return sendMime("approval request email", approverEmail,
                 "MindFort approval request from " + requesterEmail, text, html);

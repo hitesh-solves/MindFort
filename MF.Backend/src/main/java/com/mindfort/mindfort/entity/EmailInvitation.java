@@ -45,8 +45,10 @@ public class EmailInvitation {
     @Column(nullable = false)
     private Instant tokenExpiresAt;
 
+    // columnDefinition pins the DDL type to text: a native ENUM column would freeze the
+    // allowed labels at creation time and reject later lifecycle states (H2 error 22030).
     @Enumerated(EnumType.STRING)
-    @Column(nullable = false, length = 16)
+    @Column(nullable = false, length = 32, columnDefinition = "varchar(32)")
     private Status status = Status.PENDING;
 
     @Column(nullable = false)

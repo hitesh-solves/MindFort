@@ -7,7 +7,13 @@ import java.time.Instant;
 @Table(name = "friend_invitations")
 public class FriendInvitation {
 
-    public enum Status { PENDING, ACCEPTED, REJECTED, REVOKED }
+    /**
+     * Full relationship lifecycle. REMOVAL_PENDING means one side has asked to end the
+     * connection and the other side must approve; REMOVED is the terminal "ended" state;
+     * EXPIRED covers invitations whose token lapsed. REVOKED is retained for rows created
+     * by earlier versions and is treated exactly like REMOVED.
+     */
+    public enum Status { PENDING, ACCEPTED, REJECTED, REVOKED, REMOVAL_PENDING, REMOVED, EXPIRED }
 
     @Id
     @Column(length = 36)
@@ -22,7 +28,7 @@ public class FriendInvitation {
     private AppUser invitee;
 
     @Enumerated(EnumType.STRING)
-    @Column(nullable = false, length = 16)
+    @Column(nullable = false, length = 32, columnDefinition = "varchar(32)")
     private Status status = Status.PENDING;
 
     @Column(nullable = false)

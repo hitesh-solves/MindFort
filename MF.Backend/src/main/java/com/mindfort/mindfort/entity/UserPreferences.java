@@ -49,6 +49,18 @@ public class UserPreferences {
     @Column
     private java.time.Instant uninstallProtectionExpiresAt;
 
+    /**
+     * How long the owner must wait (after typing a randomised confirmation) before
+     * Uninstall Protection may be turned off in "Myself" mode. Configurable; the delay is
+     * measured with server time so it cannot be bypassed by a refresh or a clock change.
+     */
+    @Column(nullable = false)
+    private int uninstallDisableWaitMinutes = 1440;
+
+    /** Serialised pending self-service uninstall-disable request (challenge hash + unlock time). */
+    @Column(length = 1000)
+    private String pendingSelfUninstallJson;
+
     public String getUserId() { return userId; }
     public void setUserId(String userId) { this.userId = userId; }
 
@@ -86,4 +98,10 @@ public class UserPreferences {
     public void setUninstallProtectionStartedAt(java.time.Instant value) { uninstallProtectionStartedAt = value; }
     public java.time.Instant getUninstallProtectionExpiresAt() { return uninstallProtectionExpiresAt; }
     public void setUninstallProtectionExpiresAt(java.time.Instant value) { uninstallProtectionExpiresAt = value; }
+
+    public int getUninstallDisableWaitMinutes() { return uninstallDisableWaitMinutes; }
+    public void setUninstallDisableWaitMinutes(int value) { uninstallDisableWaitMinutes = value; }
+
+    public String getPendingSelfUninstallJson() { return pendingSelfUninstallJson; }
+    public void setPendingSelfUninstallJson(String value) { pendingSelfUninstallJson = value; }
 }
