@@ -36,3 +36,41 @@ From this folder, run `node --test test/*.test.cjs` (Node.js 18 or later). These
 ## Protection limits
 
 Incognito access is opt-in in Chrome settings. An ordinary extension cannot prevent a user from disabling or removing it. MindFort reports that limitation honestly; managed Chrome policy or a separately installed Windows client is needed for stronger enforcement.
+
+## Preventing disable / uninstall (what is actually possible)
+
+An ordinary, unmanaged Chrome installation gives an extension **no supported way** to stop the user
+from disabling or uninstalling it. Chrome keeps that control with the user, and MindFort does not try
+to work around it. Treat the dashboard's Uninstall Protection setting as an accountability and
+confirmation mechanism, not as a technical block against removal.
+
+The only supported way to make removal impossible is **organisation-managed Chrome**, where the
+browser itself keeps the extension installed:
+
+1. Publish the extension (Chrome Web Store, or self-host an enterprise `.crx` with an `update.xml`).
+2. Apply the extension policy on the managed devices. On Windows this is the registry policy
+   `ExtensionInstallForcelist` (or the richer `ExtensionSettings`):
+
+   ```
+   HKLM\SOFTWARE\Policies\Google\Chrome\ExtensionInstallForcelist\1 = "<extension-id>;https://<update-url>"
+   ```
+
+   - `ExtensionInstallForcelist`, or `ExtensionSettings` with `"installation_mode": "force_installed"`,
+     makes Chrome re-install the extension automatically — if the user removes it, Chrome puts it back.
+   - In `ExtensionSettings` you can also set `"incognito": true` to pre-enable Incognito access for
+     the user, and `"toolbar_pin": "force_pinned"` to keep the icon visible.
+   - On macOS use the same keys in a managed preferences profile; on ChromeOS apply them from the
+     Admin console → Devices → Chrome → Apps & extensions → Users & browsers.
+3. Verify on a managed device by opening `chrome://policy`: the extension appears under force-installed
+   extensions and the user can no longer remove it.
+
+What this does **not** cover:
+
+- A personal, unmanaged Chrome profile — the user can always disable or remove the extension there.
+- It cannot be switched on by MindFort's JavaScript or by the backend. It is a browser/OS policy.
+- It does not stop a user with OS administrator rights from uninstalling Chrome itself.
+
+Loss-of-protection reporting: the dashboard shows the extension's last successful sync time and
+installed rule count from `/api/device/rules`. A stale sync is the honest signal that browser
+protection is no longer running. MindFort cannot silently detect (or phone home about) its own
+removal, and does not pretend to.

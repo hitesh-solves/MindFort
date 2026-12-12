@@ -3,6 +3,7 @@
   "name": "MindFort Web Protection",
   "version": "0.1.0",
   "description": "Enforces your MindFort blocking rules in this browser. Browser-level protection only \u00e2\u20ac\u201d not system-wide.",
+  "incognito": "spanning",
   "permissions": [
     "storage",
     "alarms",

@@ -338,14 +338,16 @@
       try{ localStorage.setItem(KEY, JSON.stringify(state)); }catch(e){}
       const results = await Promise.all([
         MFAuth.request('/accountability/friends', 'GET'),
-        MFAuth.request('/accountability/invites', 'GET')
+        MFAuth.request('/accountability/invites', 'GET'),
+        MFAuth.request('/accountability/partner/removal-status', 'GET').catch(() => null)
       ]);
       const friendResult = results[0] || {};
       friendsData = {
         friends: Array.isArray(friendResult) ? friendResult : (Array.isArray(friendResult.friends) ? friendResult.friends : []),
         sent: Array.isArray(friendResult.sent) ? friendResult.sent : [],
         received: Array.isArray(friendResult.received) ? friendResult.received : [],
-        emailInvites: results[1]
+        emailInvites: results[1],
+        removalStatus: results[2]
       };
       if(prevMode !== state.partnerMode || prevEmail !== state.partnerEmail){
         renderPartnerUiOnly();
@@ -450,19 +452,58 @@
         remove.className='pill pill-outline partner-remove';
         remove.textContent=current.status==='accepted'?'Remove partner':'Cancel request';
         remove.onclick=async()=>{
-          if(current.status==='accepted' && state.uninstallProtection?.active){
-            if(!(await gate('Remove Accountability Partner','partner'))) return;
-          }
           remove.disabled=true;
           try{
-            await MFAuth.request('/accountability/partner','DELETE');
-            draftPartnerMode=null; partnerApprovalStatus='none';
-            await loadFriends(); renderPartner(); toast('Accountability Partner removed.');
+            const res=await MFAuth.request('/accountability/partner','DELETE');
+            if(res && res.removalPending){
+              partnerApprovalStatus='pending';
+              await ask({title:'Removal request sent', ok:'OK', cancel:false,
+                body:'Your Accountability Partner must approve ending the arrangement. '
+                   + 'It stays active until they respond to the email; nothing changes if they '
+                   + 'reject it or the request expires.'});
+            }else{
+              draftPartnerMode=null; partnerApprovalStatus='none';
+              toast('Accountability Partner removed.');
+            }
+            await loadFriends(); renderPartner();
           }catch(e){toast(e.message||'The partner could not be removed.');}
           finally{remove.disabled=false;}
         };
         row.append(remove);
       }
+    }
+    // Owner-visible removal status + the documented recovery path (only offered while
+    // Uninstall Protection is not active; the backend enforces that limit).
+    const removal=data.removalStatus;
+    if(removal && removal.status && removal.status!=='none'){
+      const REMOVAL_LABEL={pending:'Pending approval',approved:'Removal approved',rejected:'Removal rejected',expired:'Request expired',failed:'Removal could not be applied'};
+      const srow=document.createElement('div'); srow.className='partner-status-row';
+      const sinfo=document.createElement('span'); sinfo.className='partner-status-email';
+      sinfo.textContent='Partner removal: ' + (REMOVAL_LABEL[removal.status] || removal.status);
+      srow.append(sinfo); box.append(srow);
+    }
+    if(removal && removal.hasPartner && removal.partnerEmail
+        && (!state.uninstallProtection || !state.uninstallProtection.active)){
+      const rrow=document.createElement('div'); rrow.className='partner-status-row';
+      const rinfo=document.createElement('span'); rinfo.className='partner-status-email';
+      rinfo.textContent='Cannot reach this partner account?';
+      const rbtn=document.createElement('button'); rbtn.type='button';
+      rbtn.className='pill pill-outline'; rbtn.textContent='Recover access';
+      rbtn.onclick=async()=>{
+        const ok=await ask({title:'End partnership without the partner?', ok:'End partnership',
+          body:'Only use this if the partner account is inaccessible or abandoned. '
+             + 'This is audit-logged and is only allowed while Uninstall Protection is not active.'});
+        if(!ok) return;
+        rbtn.disabled=true;
+        try{
+          await MFAuth.request('/accountability/partner/recovery','POST',{});
+          state.partnerMode=''; state.partnerEmail=''; draftPartnerMode=null;
+          await syncFromServer(); await loadFriends(); renderPartner();
+          toast('Partnership ended via the recovery path.');
+        }catch(e){toast(e.message||'Recovery is not available right now.');}
+        finally{rbtn.disabled=false;}
+      };
+      rrow.append(rinfo,rbtn); box.append(rrow);
     }
     if(!currentActive){
       const form=document.createElement('form'); form.className='partner-request-form';
@@ -585,11 +626,7 @@
       return;
     }
     if(protectionIsActive()){
-      if(!(await gate('Disable Uninstall Protection','uninstall'))) return;
-      const previous=!!state.toggles.uninstall;
-      state.toggles.uninstall=false;
-      if(!(await saveToServer())){state.toggles.uninstall=previous;renderBlocking();return;}
-      partnerApprovalStatus='none'; renderBlocking(); toast('Protection was disabled with authorization.');
+      await disableUninstallProtection();
       return;
     }
     // Uninstall protection requires a configured accountability partner —
@@ -620,6 +657,56 @@
       state.uninstallProtection=protection; state.toggles.uninstall=true;
       save(true); renderBlocking(); toast('Dashboard settings locked until '+new Date(protection.expiresAt).toLocaleString());
     }catch(e){toast(e.message||'Protection could not be started.');}
+  }
+
+  /* Turning Uninstall Protection OFF. The backend owns the decision (mode + waiting
+     period); this UI only drives it. "friend" mode emails the Accountability Partner,
+     "myself" mode requires a server-issued random phrase plus the waiting period. */
+  async function disableUninstallProtection(){
+    let st;
+    try{ st = await MFAuth.request('/protection/disable/status','GET'); }
+    catch(e){ toast(e.message||'Could not read the Uninstall Protection status.'); return; }
+    if(st.mode === 'friend'){
+      let res = null;
+      try{ res = await MFAuth.request('/protection/disable/request','POST',{}); }
+      catch(e){ toast(e.message||'The approval request could not be sent.'); return; }
+      await ask({title:'Approval request sent', ok:'OK', cancel:false,
+        body:'Uninstall Protection stays ON until your Accountability Partner approves.'
+           + (st.partnerEmail ? '\n\nRequest sent to ' + st.partnerEmail + '.' : '')
+           + (res && res.message ? '\n\n' + res.message : '')});
+      renderBlocking();
+      return;
+    }
+    // Myself mode: get a fresh random phrase; the waiting period is server-timed and
+    // survives a refresh or a clock change.
+    let req;
+    try{ req = await MFAuth.request('/protection/disable/request','POST',{}); }
+    catch(e){ toast(e.message||'The confirmation could not be started.'); return; }
+    const phrase = String(req.phrase || '');
+    const waitMs = Math.max(0, Number(req.remainingMillis) || 0);
+    const waitText = waitMs > 0 ? fmtProtectionRemaining(waitMs) : 'no waiting period';
+    const typed = await ask({
+      title:'Are you sure you want to disable Uninstall Protection?',
+      body:'Your protection is currently enabled. Disabling it requires completing the confirmation '
+         + 'process and waiting for the configured period (' + waitText + ').\n\n'
+         + 'Type this exact phrase to confirm:\n\n' + phrase,
+      input:phrase, ok:'Confirm'});
+    if(typeof typed !== 'string') return;
+    let out;
+    try{ out = await MFAuth.request('/protection/disable/confirm','POST',{phrase:typed}); }
+    catch(e){ toast(e.message||'The confirmation text did not match. Nothing was changed.'); return; }
+    if(out.disabled){
+      state.toggles.uninstall = false;
+      state.uninstallProtection = { active:false, startedAt:null, expiresAt:null, remainingMillis:0,
+        backendSettingsLocked:false, extensionRemovalEnforced:false, managedPolicyRequired:true };
+      save(true); renderBlocking(); toast('Uninstall Protection is now off.');
+      return;
+    }
+    await ask({title:'Confirmation accepted — waiting period active', ok:'OK', cancel:false,
+      body:'Your confirmation was accepted, but Uninstall Protection stays ON for another '
+         + fmtProtectionRemaining(Number(out.remainingMillis) || 0)
+         + '.\n\nReturn after the waiting period and confirm again to finish.'});
+    renderBlocking();
   }
 
   function renderBlocking(){
@@ -928,33 +1015,26 @@
   async function removeItem(idx){
     const val = currentItems()[idx];
     if(val === undefined) return;
-    // Accountability Protection: while it is ON, removing an existing keyword/rule must be
-    // authorized by the partner for THAT SPECIFIC rule. The backend enforces this too — this
-    // gate explains it and drives the approval request. The rule key is derived server-side so
-    // an approval for one entry can never unlock a different one.
-    if(state.uninstallProtection && state.uninstallProtection.active){
-      if(isApiAuthed()){
-        let key = '';
-        try{
-          const st = await MFAuth.request('/accountability/blocklist/approval'
-            + '?listType=' + encodeURIComponent(mainTab)
-            + '&itemType=' + encodeURIComponent(subTab)
-            + '&value=' + encodeURIComponent(val), 'GET');
-          key = (st && st.featureKey) || '';
-        }catch(_e){ key = ''; }
-        if(!key){ toast('Could not verify the accountability status for this item. Nothing was removed.'); return; }
-        const ok = await gate('Remove “' + val + '” from your blocklist', key);
-        if(!ok) return;
-      }
-    }
+    // The backend is authoritative: while Accountability Protection is ON it refuses the
+    // delete for an existing entry and emails the partner a rule-specific approval request.
+    // There is no frontend-only path around this.
     if(isApiAuthed()){
+      const q = `?listType=${encodeURIComponent(mainTab)}&itemType=${encodeURIComponent(subTab)}&value=${encodeURIComponent(val)}`;
       try{
-        const q = `?listType=${encodeURIComponent(mainTab)}&itemType=${encodeURIComponent(subTab)}&value=${encodeURIComponent(val)}`;
         const res = await MFAuth.request('/blocklist' + q, 'DELETE');
         if(res && res.lists) state.lists = res.lists;
         else currentItems().splice(idx, 1);
         save(true); renderList();
-      }catch(err){ toast(err.message); }
+      }catch(err){
+        if(err.status === 403){
+          await ask({title:'Partner approval required', ok:'OK', cancel:false,
+            body:(err.message || 'Your Accountability Partner must approve this removal.')
+               + '\n\nAn approval email has been sent to your partner. The entry stays in place '
+               + 'until they approve it, and is untouched if they reject the request or it expires.'});
+        }else{
+          toast(err.message);
+        }
+      }
       return;
     }
     currentItems().splice(idx, 1); save(true); renderList();
@@ -1289,7 +1369,9 @@
       try{
         const r = await MFAuth.request('/device/pair','POST',{});
         await ask({title:'Connect extension', cancel:false, ok:'Done',
-          body:'In the extension Options page, choose "Pair with dashboard" and enter this code within 5 minutes:\n\n'+r.code});
+          body:'In the extension Options page, choose "Pair with dashboard" and enter this code within 5 minutes:\n\n'+r.code
+             + '\n\nIncognito: MindFort cannot turn this on for you. Open chrome://extensions → MindFort → Details and enable "Allow in Incognito". Blocking then applies in Incognito windows as well.'
+             + '\n\nUninstalling: on a normal personal Chrome, MindFort cannot stop you disabling or removing the extension — Chrome gives extensions no way to do that. Only a managed/force-installed browser profile can enforce it by policy.'});
       }catch(e){ toast(e.message); }
     };
     $('btnLogout').onclick = async () => {
