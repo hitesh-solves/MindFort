@@ -78,10 +78,16 @@ class DeviceEnforcementFoundationTests {
     }
 
     private void configureFriend(AppUser user) {
-        service.saveUserData(user, Map.of(
-                "partnerMode", "friend",
-                "partnerEmail", "partner-" + System.nanoTime() + "@example.com"
-        ));
+        // Friend mode now requires an actually-accepted partner invitation.
+        AtomicReference<String> inviteLink = new AtomicReference<>();
+        doAnswer(inv -> { inviteLink.set(inv.getArgument(2)); return true; })
+                .when(emailService).sendFriendInviteEmail(anyString(), anyString(), anyString());
+        String partnerEmail = "partner-" + System.nanoTime() + "@example.com";
+        service.inviteFriend(user, partnerEmail);
+        String link = inviteLink.get();
+        int start = link.indexOf("token=") + "token=".length();
+        int end = link.indexOf('&', start);
+        service.respondEmailInvitePublic(link.substring(start, end < 0 ? link.length() : end), true);
     }
 
     private String requestApproval(AppUser user, String label) {
@@ -109,7 +115,7 @@ class DeviceEnforcementFoundationTests {
 
         @SuppressWarnings("unchecked")
         Map<String, Object> categories = (Map<String, Object>) first.get("categories");
-        assertEquals(9, categories.size());
+        assertEquals(7, categories.size());
         @SuppressWarnings("unchecked")
         Map<String, Object> adult = (Map<String, Object>) categories.get("adult");
         assertEquals(false, adult.get("builtInComplete"));

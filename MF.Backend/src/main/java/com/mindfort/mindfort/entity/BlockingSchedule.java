@@ -33,6 +33,14 @@ public class BlockingSchedule {
     @Column(nullable = false, length = 255)
     private String categories = "";
 
+    /** Optional comma-separated websites/keywords enforced only while this schedule is active. */
+    @Column(length = 1000)
+    private String sites;
+
+    /** Optional IANA timezone id (e.g. Asia/Kolkata); NULL falls back to server default. */
+    @Column(name = "time_zone", length = 64)
+    private String timeZone;
+
     @Column(nullable = false)
     private boolean enabled = true;
 
@@ -69,6 +77,12 @@ public class BlockingSchedule {
 
     public String getCategories() { return categories; }
     public void setCategories(String categories) { this.categories = categories; }
+
+    public String getSites() { return sites == null ? "" : sites; }
+    public void setSites(String sites) { this.sites = sites; }
+
+    public String getTimeZone() { return timeZone; }
+    public void setTimeZone(String timeZone) { this.timeZone = timeZone; }
 
     public boolean isEnabled() { return enabled; }
     public void setEnabled(boolean enabled) { this.enabled = enabled; }

@@ -20,3 +20,8 @@ Thumbs.db
 
 # Local backups stay on disk, not in git
 backups/
+
+# Logs & temp
+*.log
+*.bak
+*.tmp

@@ -14,7 +14,7 @@ public class ApprovalRequest {
     public enum Status { PENDING, APPROVED, REJECTED, CONSUMED, EXPIRED, EXECUTED, FAILED }
 
     /** What the requester is asking permission to do. Action- and resource-specific. */
-    public enum Action { UNINSTALL_DISABLE, PARTNER_REMOVE, BLOCKLIST_DELETE, FEATURE_DISABLE }
+    public enum Action { UNINSTALL_DISABLE, PARTNER_REMOVE, BLOCKLIST_DELETE, FEATURE_DISABLE, LOGOUT, MODE_SWITCH }
 
     @Id
     @Column(length = 36)
@@ -71,6 +71,10 @@ public class ApprovalRequest {
     @Column
     private Instant executedAt;
 
+    /** Server timestamp before which an approved action cannot be executed (waiting period). */
+    @Column(name = "execute_after")
+    private Instant executeAfter;
+
     /** Non-sensitive reason recorded when an approved action fails (audit trail). */
     @Column(name = "failure_reason", length = 200)
     private String failureReason;
@@ -97,6 +101,8 @@ public class ApprovalRequest {
     public void setTargetResourceType(String targetResourceType) { this.targetResourceType = targetResourceType; }
     public Instant getExecutedAt() { return executedAt; }
     public void setExecutedAt(Instant executedAt) { this.executedAt = executedAt; }
+    public Instant getExecuteAfter() { return executeAfter; }
+    public void setExecuteAfter(Instant executeAfter) { this.executeAfter = executeAfter; }
     public String getFailureReason() { return failureReason; }
     public void setFailureReason(String failureReason) { this.failureReason = failureReason; }
     public String getTokenHash() { return tokenHash; }

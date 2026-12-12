@@ -61,6 +61,13 @@ public class UserPreferences {
     @Column(length = 1000)
     private String pendingSelfUninstallJson;
 
+    /**
+     * Optional waiting period (minutes) enforced AFTER partner approval in Friend mode.
+     * Nullable so ddl-auto=update safely adds it; NULL means 0 minutes.
+     */
+    @Column(name = "friend_approval_wait_minutes")
+    private Integer friendApprovalWaitMinutes;
+
     public String getUserId() { return userId; }
     public void setUserId(String userId) { this.userId = userId; }
 
@@ -104,4 +111,7 @@ public class UserPreferences {
 
     public String getPendingSelfUninstallJson() { return pendingSelfUninstallJson; }
     public void setPendingSelfUninstallJson(String value) { pendingSelfUninstallJson = value; }
+
+    public int getFriendApprovalWaitMinutes() { return friendApprovalWaitMinutes == null ? 0 : Math.max(0, friendApprovalWaitMinutes); }
+    public void setFriendApprovalWaitMinutes(Integer value) { friendApprovalWaitMinutes = value; }
 }

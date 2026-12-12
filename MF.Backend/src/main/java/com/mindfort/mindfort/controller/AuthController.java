@@ -3,10 +3,12 @@ package com.mindfort.mindfort.controller;
 import com.mindfort.mindfort.entity.AppUser;
 import com.mindfort.mindfort.service.ApiException;
 import com.mindfort.mindfort.service.MindfortService;
+import jakarta.servlet.http.HttpServletRequest;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
 import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.servlet.support.ServletUriComponentsBuilder;
 
 import java.util.Map;
 
@@ -83,16 +85,54 @@ public class AuthController {
         return ResponseEntity.ok(service.verifyOtp(requireUser(auth), code));
     }
 
+    private static String requestBaseUrl(HttpServletRequest request) {
+        if (request == null) {
+            return null;
+        }
+        String host = request.getServerName();
+        if (host == null || "localhost".equalsIgnoreCase(host) || "127.0.0.1".equals(host)) {
+            return null;
+        }
+        try {
+            return ServletUriComponentsBuilder.fromContextPath(request).build().toUriString();
+        } catch (IllegalArgumentException ex) {
+            return null;
+        }
+    }
+
+    private static String sessionToken(Authentication auth) {
+        return auth == null ? null : String.valueOf(auth.getCredentials());
+    }
+
+    /** Status of the protection-gated logout flow for the current session. */
+    @GetMapping("/logout/status")
+    public ResponseEntity<Map<String, Object>> logoutStatus(Authentication auth) {
+        return ResponseEntity.ok(service.logoutStatus(requireUser(auth), sessionToken(auth)));
+    }
+
+    /** Begin logout: partner approval request (Friend) or Myself challenge + wait. */
+    @PostMapping("/logout/request")
+    public ResponseEntity<Map<String, Object>> logoutRequest(Authentication auth, HttpServletRequest request) {
+        return ResponseEntity.ok(service.startLogout(requireUser(auth), sessionToken(auth), requestBaseUrl(request)));
+    }
+
+    /** Complete the Myself-mode logout confirmation. */
+    @PostMapping("/logout/confirm")
+    public ResponseEntity<Map<String, Object>> logoutConfirm(Authentication auth,
+            @RequestBody(required = false) Map<String, String> body) {
+        String phrase = body == null || body.get("phrase") == null ? null : body.get("phrase");
+        return ResponseEntity.ok(service.confirmLogout(requireUser(auth), sessionToken(auth), phrase));
+    }
+
     @PostMapping("/logout")
-    public ResponseEntity<Map<String, Object>> logout(Authentication auth) {
-        String token = auth == null ? null : String.valueOf(auth.getCredentials());
-        service.logout(token);
-        return ResponseEntity.ok(Map.of("ok", true));
+    public ResponseEntity<Map<String, Object>> logout(Authentication auth, HttpServletRequest request) {
+        Map<String, Object> res = service.logout(requireUser(auth), sessionToken(auth), requestBaseUrl(request));
+        return ResponseEntity.ok(res);
     }
 
     @DeleteMapping("/account")
     public ResponseEntity<Map<String, Object>> deleteAccount(Authentication auth) {
-        service.deleteAccount(requireUser(auth));
+        service.deleteAccountProtected(requireUser(auth));
         return ResponseEntity.ok(Map.of("deleted", true));
     }
 }

@@ -35,14 +35,34 @@ function ruleMatchesTarget(rule, url) {
   return keywordMatches(value, full, !!rule.matchWholeWord);
 }
 
+// Wall-clock parts (weekday + HH:MM) for `now` in an IANA time zone.
+// Falls back to the device zone when the id is missing or invalid.
+function zonedParts(now, timeZone) {
+  try {
+    if (timeZone) {
+      const parts = new Intl.DateTimeFormat('en-US', {
+        timeZone, weekday: 'short', hour: '2-digit', minute: '2-digit', hour12: false
+      }).formatToParts(now);
+      const get = t => (parts.find(p => p.type === t) || {}).value || '';
+      const weekday = get('weekday').slice(0, 3).toUpperCase();
+      let hour = parseInt(get('hour'), 10); if (hour === 24) hour = 0;
+      const minute = parseInt(get('minute'), 10);
+      if (weekday && Number.isFinite(hour) && Number.isFinite(minute)) {
+        return { day: weekday, minutes: hour * 60 + minute };
+      }
+    }
+  } catch (_) { /* invalid zone: fall back to device local time */ }
+  return { day: DAY_KEYS[now.getDay()], minutes: now.getHours() * 60 + now.getMinutes() };
+}
+
 function inScheduleWindow(sched, now) {
   if (!sched || sched.enabled === false) return false;
   const days = (sched.daysOfWeek && sched.daysOfWeek.length ? sched.daysOfWeek : ['MON','TUE','WED','THU','FRI'])
     .map(d => String(d).toUpperCase().slice(0,3));
-  const day = DAY_KEYS[now.getDay()];
-  if (!days.includes(day)) return false;
+  const parts = zonedParts(now || new Date(), sched.timeZone);
+  if (!days.includes(parts.day)) return false;
+  const cur = parts.minutes;
   const toMin = t => { const [h,m] = String(t||'00:00').split(':').map(Number); return h*60+m; };
-  const cur = now.getHours()*60 + now.getMinutes();
   const s = toMin(sched.startTime), e = toMin(sched.endTime);
   if (s === e) return true;
   return s < e ? (cur >= s && cur < e) : (cur >= s || cur < e); // cross-midnight
@@ -242,6 +262,20 @@ function planDnrRules(payload, now, quotaOverrides) {
   SELF_HOSTS.forEach(host => add({priority: 3000, action: {type: 'allow'},
     condition: {urlFilter: '*://' + host + '*', resourceTypes: ['main_frame','sub_frame']}}, 'self-host'));
 
+  // The configured post-block redirect target must never be blocked itself, or the
+  // blocked page would bounce between blocked.html and the destination forever.
+  try {
+    const redir = payload.screen && payload.screen.redirect ? String(payload.screen.redirect).trim() : '';
+    if (redir) {
+      const u = new URL(redir);
+      if ((u.protocol === 'http:' || u.protocol === 'https:') && u.hostname) {
+        const dom = toRequestDomain(u.hostname);
+        if (dom) add({priority: 2500, action: {type: 'allow'},
+          condition: {requestDomains: [dom], resourceTypes: ['main_frame']}}, 'redirect-target');
+      }
+    }
+  } catch (_) { /* invalid redirect URL: backend already validates it */ }
+
   const scopeOk = r => !r.deviceScope || ['all','browser'].includes(r.deviceScope);
   for (const r of details.filter(r => r.listType === 'white' && r.enabled !== false && scopeOk(r))) {
     const condition = conditionFor(r, ['main_frame','sub_frame']);
@@ -274,6 +308,20 @@ function planDnrRules(payload, now, quotaOverrides) {
       const condition = categoryCondition(raw, ['main_frame','sub_frame']);
       if (!condition) { invalidEntries++; continue; }
       add({priority: 800, action: {type: 'block'}, condition}, 'category');
+    }
+  }
+
+  // Schedule-scoped sites/keywords: enforced only while a schedule window is active.
+  const seenScheduleSite = new Set();
+  for (const sched of activeSchedules) {
+    for (const site of sched.sites || []) {
+      const raw = String(site).toLowerCase().trim();
+      if (!raw || seenScheduleSite.has(raw)) continue;
+      seenScheduleSite.add(raw);
+      const condition = conditionFor({value: raw}, ['main_frame']);
+      if (!condition) { invalidEntries++; continue; }
+      add({priority: 900, action: {type: 'redirect', redirect: {extensionPath: '/blocked.html'}},
+        condition}, 'schedule-site');
     }
   }
 

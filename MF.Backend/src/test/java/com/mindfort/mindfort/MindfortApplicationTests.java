@@ -80,6 +80,12 @@ class MindfortApplicationTests {
 	private SessionCleanupService cleanupService;
 
 	@Autowired
+	private com.mindfort.mindfort.repository.ApprovalRequestRepository approvalRepository;
+
+	@Autowired
+	private com.mindfort.mindfort.repository.ProtectedActionStateRepository protectedActionRepository;
+
+	@Autowired
 	private CorsConfigurationSource corsConfigurationSource;
 
 	@Autowired
@@ -205,10 +211,9 @@ class MindfortApplicationTests {
 		assertEquals(false, failedSignup.get("otpSent"));
 		userRepository.findByEmail(failedEmail).ifPresent(service::deleteAccount);
 
+		connectEmailPartner(user);
 		service.saveUserData(user, Map.of(
 				"toggles", Map.of("shorts", true, "adult", true),
-				"partnerMode", "friend",
-				"partnerEmail", "partner@example.com",
 				"screen", Map.of("msg", "Stay focused", "count", 5, "redirect", "https://example.com")
 		));
 
@@ -815,8 +820,8 @@ class MindfortApplicationTests {
 		ApiException refused = assertThrows(ApiException.class,
 				() -> service.removeBlockRule(user, "block", "sites", "youtube.com"));
 		assertEquals(HttpStatus.FORBIDDEN, refused.getStatus());
-		assertEquals("Your Accountability Protection is enabled. You need approval from your "
-				+ "Accountability Partner to remove this rule.", refused.getMessage());
+		assertTrue(refused.getMessage().contains("Accountability Partner must approve"),
+				"unexpected message: " + refused.getMessage());
 		// Every entry must still be present while the approval is pending.
 		assertTrue(blockSites(user).contains("youtube.com"));
 		assertTrue(blockSites(user).contains("facebook.com"));
@@ -1022,5 +1027,238 @@ class MindfortApplicationTests {
 		assertEquals(HttpStatus.CONFLICT, assertThrows(ApiException.class,
 				() -> service.recoverAccountabilityPartner(user)).getStatus());
 		assertEquals(partnerEmail, service.getSettings(user).get("partnerEmail"));
+	}
+
+	/* ----- Protected logout, mode switching, schedules (Phase 2/3 work) ----- */
+
+	private String loginToken(AppUser user) {
+		Map<String, Object> res = service.login(user.getEmail(), "SecurePass123!");
+		return String.valueOf(res.get("token"));
+	}
+
+	@Test
+	void logoutInFriendModeRequiresPartnerApprovalAndDeletesOnlyThatSession() {
+		AppUser user = createVerifiedUser("logout-friend");
+		connectEmailPartner(user);
+		// connectEmailPartner already configured partnerMode=friend + partnerEmail.
+		service.startUninstallProtection(user, 3);
+		String token = loginToken(user);
+
+		AtomicReference<String> approvalLink = captureApprovalEmail(null);
+		// Direct logout attempt is refused and leaves the session alive.
+		assertEquals(HttpStatus.FORBIDDEN, assertThrows(ApiException.class,
+				() -> service.logout(user, token, null)).getStatus());
+		assertTrue(sessionRepository.findById(token).isPresent(), "session must survive a refused logout");
+
+		Map<String, Object> decision = service.respondToApproval(invitationToken(approvalLink.get()), true);
+		assertEquals("approved", decision.get("decision"));
+		assertEquals(Boolean.TRUE, decision.get("executed"));
+		assertTrue(sessionRepository.findById(token).isEmpty(), "approved logout must end the session");
+		assertEquals(HttpStatus.GONE, assertThrows(ApiException.class,
+				() -> service.respondToApproval(invitationToken(approvalLink.get()), true)).getStatus());
+		service.deleteAccount(user);
+	}
+
+	@Test
+	void logoutInMyselfModeRequiresPhraseAndServerWaitingPeriod() {
+		AppUser user = createVerifiedUser("logout-myself");
+		service.saveUserData(user, Map.of("partnerMode", "myself"));
+		service.startUninstallProtection(user, 3);
+		String token = loginToken(user);
+
+		Map<String, Object> started = service.startLogout(user, token, null);
+		assertEquals("myself", started.get("mode"));
+		String phrase = String.valueOf(started.get("phrase"));
+		assertFalse(phrase.isBlank());
+		assertTrue(sessionRepository.findById(token).isPresent());
+
+		// Wrong phrase changes nothing.
+		assertEquals(HttpStatus.BAD_REQUEST, assertThrows(ApiException.class,
+				() -> service.confirmLogout(user, token, "not-the-phrase")).getStatus());
+		assertTrue(sessionRepository.findById(token).isPresent());
+
+		// Correct phrase before unlock only confirms; the session stays active.
+		Map<String, Object> early = service.confirmLogout(user, token, phrase);
+		assertEquals(false, early.get("loggedOut"));
+		assertTrue(sessionRepository.findById(token).isPresent());
+
+		// Simulate the server-side waiting period elapsing, then confirm again.
+		String hash = startedPhraseHash(user, token);
+		var state = protectedActionRepository
+				.findFirstByUserIdAndActionKeyAndUsedFalseOrderByIssuedAtDesc(user.getId(), hash)
+				.orElseThrow();
+		state.setUnlockAt(Instant.now().minusSeconds(1));
+		protectedActionRepository.save(state);
+
+		Map<String, Object> done = service.confirmLogout(user, token, phrase);
+		assertEquals(true, done.get("loggedOut"));
+		assertTrue(sessionRepository.findById(token).isEmpty());
+		service.deleteAccount(user);
+	}
+
+	private String startedPhraseHash(AppUser user, String token) {
+		// logout feature key = "logout:" + sha256(token)[0:32]; the state row is the
+		// single unused one for this user, so find it directly.
+		return protectedActionRepository.findByUserIdAndUsedFalse(user.getId()).stream()
+				.map(com.mindfort.mindfort.entity.ProtectedActionState::getActionKey)
+				.filter(k -> k.startsWith("logout:"))
+				.findFirst().orElseThrow();
+	}
+
+	@Test
+	void friendToMyselfModeSwitchNeedsConfirmationAndPartnerApproval() {
+		AppUser user = createVerifiedUser("mode-switch");
+		connectEmailPartner(user);
+		// connectEmailPartner already configured partnerMode=friend + partnerEmail.
+		service.saveUserData(user, Map.of("uninstallDisableWaitMinutes", 0));
+		service.startUninstallProtection(user, 3);
+
+		// Step 1: the exact Myself confirmation text is required BEFORE anything else.
+		ApiException needsPhrase = assertThrows(ApiException.class,
+				() -> service.saveUserData(user, Map.of("partnerMode", "myself")));
+		assertEquals(HttpStatus.FORBIDDEN, needsPhrase.getStatus());
+		assertEquals("friend", service.getSettings(user).get("partnerMode"));
+
+		// Complete the Myself confirmation for the mode-switch action key.
+		Map<String, Object> started = service.startMyselfAction(user, "partner:mode:myself");
+		Map<String, Object> confirmed = service.confirmMyselfAction(user,
+				"partner:mode:myself", String.valueOf(started.get("phrase")));
+		assertEquals(true, confirmed.get("ready"));
+
+		// Step 2: with protection ON, the partner approval is still required.
+		AtomicReference<String> approvalLink = captureApprovalEmail(null);
+		ApiException refused = assertThrows(ApiException.class,
+				() -> service.saveUserData(user, Map.of("partnerMode", "myself")));
+		assertEquals(HttpStatus.CONFLICT, refused.getStatus());
+		// Pending request: the existing Friend mode is retained, not half-applied.
+		assertEquals("friend", service.getSettings(user).get("partnerMode"));
+		assertEquals("pending", service.getUserData(user).get("modeSwitch") instanceof Map<?, ?> ms
+				? String.valueOf(ms.get("status")) : "missing");
+
+		Map<String, Object> decision = service.respondToApproval(invitationToken(approvalLink.get()), true);
+		assertEquals("approved", decision.get("decision"));
+		assertEquals("myself", service.getSettings(user).get("partnerMode"));
+		service.deleteAccount(user);
+	}
+
+	@Test
+	void friendToMyselfWithoutProtectionStillNeedsTheConfirmationText() {
+		AppUser user = createVerifiedUser("mode-switch-off");
+		connectEmailPartner(user);
+		// connectEmailPartner already configured partnerMode=friend + partnerEmail.
+
+		assertEquals(HttpStatus.FORBIDDEN, assertThrows(ApiException.class,
+				() -> service.saveUserData(user, Map.of("partnerMode", "myself"))).getStatus());
+		assertEquals("friend", service.getSettings(user).get("partnerMode"));
+
+		Map<String, Object> started = service.startMyselfAction(user, "partner:mode:myself");
+		service.confirmMyselfAction(user, "partner:mode:myself", String.valueOf(started.get("phrase")));
+		service.saveUserData(user, Map.of("partnerMode", "myself"));
+		assertEquals("myself", service.getSettings(user).get("partnerMode"));
+		service.deleteAccount(user);
+	}
+
+	@Test
+	void myselfToFriendModeRequiresAnAcceptedPartnerAndTheMyselfGate() {
+		AppUser user = createVerifiedUser("mode-upgrade");
+		service.saveUserData(user, Map.of("partnerMode", "myself"));
+		service.startUninstallProtection(user, 3);
+
+		// No accepted partner -> cannot enter Friend mode.
+		assertEquals(HttpStatus.CONFLICT, assertThrows(ApiException.class,
+				() -> service.saveUserData(user, Map.of("partnerMode", "friend",
+						"partnerEmail", "nobody-" + System.nanoTime() + "@example.com"))).getStatus());
+		assertEquals("myself", service.getSettings(user).get("partnerMode"));
+		service.deleteAccount(user);
+	}
+
+	@Test
+	void approvalRequestsAreReusedExpiredAndRateLimited() {
+		AppUser user = createVerifiedUser("approval-dedupe");
+		connectEmailPartner(user);
+		// connectEmailPartner already configured partnerMode=friend + partnerEmail.
+		service.startUninstallProtection(user, 3);
+		captureApprovalEmail(null);
+
+		Map<String, Object> first = service.startUninstallDisable(user);
+		assertEquals(true, first.get("pending"));
+		// A second identical request reuses the pending one instead of duplicating it.
+		Map<String, Object> second = service.startUninstallDisable(user);
+		assertEquals(true, second.get("duplicate"));
+		long pending = approvalRepository.countByRequesterIdAndStatus(
+				user.getId(), com.mindfort.mindfort.entity.ApprovalRequest.Status.PENDING);
+		assertEquals(1, pending, "only one live pending request may exist per action");
+
+		// Expire the pending row server-side; the next request must create a fresh one.
+		var stale = approvalRepository.findByRequesterIdAndStatus(
+				user.getId(), com.mindfort.mindfort.entity.ApprovalRequest.Status.PENDING).get(0);
+		stale.setExpiresAt(Instant.now().minusSeconds(60));
+		approvalRepository.save(stale);
+		Map<String, Object> third = service.startUninstallDisable(user);
+		assertNotEquals(true, third.get("duplicate"));
+		service.deleteAccount(user);
+	}
+
+	@Test
+	void deferredApprovalExecutesOnlyAfterTheServerWaitElapses() {
+		AppUser user = createVerifiedUser("approval-wait");
+		service.saveUserData(user, Map.of("friendApprovalWaitMinutes", 30));
+		connectEmailPartner(user);
+		// connectEmailPartner already configured partnerMode=friend + partnerEmail.
+		service.startUninstallProtection(user, 3);
+
+		AtomicReference<String> approvalLink = captureApprovalEmail(null);
+		service.startUninstallDisable(user);
+		Map<String, Object> decision = service.respondToApproval(invitationToken(approvalLink.get()), true);
+		assertEquals("approved", decision.get("decision"));
+		assertEquals(true, decision.get("deferred"));
+		assertEquals(false, decision.get("executed"));
+		// Waiting period: protection is still on even though the partner approved.
+		assertEquals(true, service.uninstallDisableStatus(user).get("protectionActive"));
+
+		// Pull the executeAfter into the past; the next user call completes it once.
+		var approved = approvalRepository.findByRequesterIdAndStatusOrderByCreatedAtDesc(
+				user.getId(), com.mindfort.mindfort.entity.ApprovalRequest.Status.APPROVED).get(0);
+		approved.setExecuteAfter(Instant.now().minusSeconds(1));
+		approvalRepository.save(approved);
+		service.getUserData(user);
+		assertEquals(false, service.uninstallDisableStatus(user).get("protectionActive"));
+		service.deleteAccount(user);
+	}
+
+	@Test
+	void schedulesAcceptSitesAndTimeZoneAndRejectBadValues() {
+		AppUser user = createVerifiedUser("schedule-sites");
+		Map<String, Object> created = service.createSchedule(user, Map.of(
+				"name", "Deep work", "startTime", "00:00", "endTime", "23:59",
+				"daysOfWeek", List.of("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN"),
+				"categories", List.of(), "sites", List.of("Example.com", "reddit.com"),
+				"timeZone", "Asia/Kolkata"));
+		assertEquals(List.of("example.com", "reddit.com"), created.get("sites"));
+		assertEquals("Asia/Kolkata", created.get("timeZone"));
+
+		// An active schedule's site entry blocks through rule evaluation.
+		Map<String, Object> verdict = service.evaluateTarget(user, "https://www.example.com/page", "site");
+		assertEquals(true, verdict.get("blocked"));
+		assertTrue(String.valueOf(verdict.get("reason")).startsWith("schedule_"));
+
+		assertEquals(HttpStatus.BAD_REQUEST, assertThrows(ApiException.class,
+				() -> service.createSchedule(user, Map.of(
+						"name", "Bad tz", "startTime", "09:00", "endTime", "10:00",
+						"timeZone", "Not/AZone"))).getStatus());
+		service.deleteAccount(user);
+	}
+
+	@Test
+	void accountDeletionIsBlockedWhileProtectionIsActive() {
+		AppUser user = createVerifiedUser("delete-protected");
+		service.startUninstallProtection(user, 3);
+		assertEquals(HttpStatus.FORBIDDEN, assertThrows(ApiException.class,
+				() -> service.deleteAccountProtected(user)).getStatus());
+		UserPreferences prefs = preferencesRepository.findById(user.getId()).orElseThrow();
+		prefs.setUninstallProtectionExpiresAt(Instant.now().minusSeconds(1));
+		preferencesRepository.save(prefs);
+		service.deleteAccountProtected(user);
+		assertTrue(userRepository.findById(user.getId()).isEmpty());
 	}
 }

@@ -14,9 +14,7 @@
       {k:'wachan', t:'Block WhatsApp channels', info:'Blocks WhatsApp channels and updates.'},
       {k:'tgsearch', t:'Block Telegram search', info:'Blocks the search feature inside Telegram.'}]},
     {title:'Advanced Blocking', icon:'ban', rows:[
-      {k:'uninstall', t:'Uninstall protection', info:'Locks protected dashboard settings for a chosen duration. It cannot prevent removal of an extension on an unmanaged browser.'},
-      {k:'browsers', t:'Block unsupported browsers', info:'Blocks browsers that MindFort cannot filter.'},
-      {k:'newapps', t:'Block newly installed apps', info:'Automatically blocks apps as soon as they are installed.'}]},
+      {k:'uninstall', t:'Uninstall protection', info:'Locks protected dashboard settings for a chosen duration. It cannot prevent removal of an extension on an unmanaged browser.'}]},
     {title:'Customize Blocked screen', icon:'phone', rows:[
       {k:'msg', t:'Blocked screen message', edit:true, info:'The message shown when something is blocked.'},
       {k:'count', t:'Blocked screen countdown', edit:true, info:'How many seconds the blocked screen stays before closing.'},
@@ -32,6 +30,7 @@
     partnerMode:'', partnerEmail:'', pending:{friend:null, delay:{}},
     uninstallProtection:{active:false,startedAt:null,expiresAt:null,remainingMillis:0,
       backendSettingsLocked:false,extensionRemovalEnforced:false,managedPolicyRequired:true},
+    modeSwitch:null,
     screen:{msg:'This page is blocked.', count:3, redirect:''},
     schedules:[], focusEnd:0
   };
@@ -600,7 +599,9 @@
       txt.append(title,desc); b.append(dot,txt); b.onclick=()=>chooseMode(key); host.append(b);
     });
     $('btnPartner').hidden=!mode || mode==='friend';
-    $('partnerInstructions').textContent=mode==='friend'?'Send an invitation to one trusted person.':mode==='myself'?MODES.myself.d:mode==='timedelay'?MODES.timedelay.d:'Choose how you want accountability enforced.';
+    const modePending = state.modeSwitch && state.modeSwitch.status === 'pending';
+    $('partnerInstructions').textContent=(mode==='friend'?'Send an invitation to one trusted person.':mode==='myself'?MODES.myself.d:mode==='timedelay'?MODES.timedelay.d:'Choose how you want accountability enforced.')
+      + (modePending ? ' A mode-change request is awaiting your partner\u2019s approval; the current mode stays active until they respond.' : '');
   }
   function renderPartner(){
     renderPartnerUiOnly();
@@ -618,7 +619,18 @@
     const prev={mode:state.partnerMode,email:state.partnerEmail,pending:clone(state.pending)};
     state.partnerMode=mode; state.partnerEmail=''; draftPartnerMode=null;
     if(isApiAuthed()){
-      if(!(await saveToServer())){state.partnerMode=prev.mode;state.partnerEmail=prev.email;state.pending=prev.pending;renderPartner();return;}
+      let okSave = await saveToServer();
+      // Friend -> Myself requires the exact server-issued confirmation text first;
+      // when protection is ON the partner approval is still required afterwards.
+      if(!okSave && mode==='myself' && prev.mode==='friend' && await myselfModeSwitchFlow()){
+        state.partnerMode=mode; state.partnerEmail='';
+        okSave = await saveToServer();
+      }
+      if(!okSave){
+        state.partnerMode=prev.mode;state.partnerEmail=prev.email;state.pending=prev.pending;
+        await syncFromServer(); // pick up a pending partner approval for the mode change
+        renderPartner();return;
+      }
     } else save(true);
     renderPartner(); renderBlocking(); toast(MODES[mode].t+' is now active');
   }
@@ -781,7 +793,10 @@
       const wrap = document.createElement('span');
       const name = document.createElement('span'); name.className = 'name'; name.textContent = sched.name;
       const cats = (sched.categories && sched.categories.length) ? ' · ' + sched.categories.join(', ') : '';
-      const sm = document.createElement('small'); sm.textContent = `${sched.startTime}–${sched.endTime} · ${(sched.daysOfWeek || ['MON','TUE','WED','THU','FRI']).join(', ')}${cats}`;
+      const siteList = Array.isArray(sched.sites) ? sched.sites : [];
+      const siteTxt = siteList.length ? ' · sites: ' + siteList.slice(0, 3).join(', ') + (siteList.length > 3 ? '…' : '') : '';
+      const tzTxt = sched.timeZone ? ' · ' + sched.timeZone : '';
+      const sm = document.createElement('small'); sm.textContent = `${sched.startTime}–${sched.endTime} · ${(sched.daysOfWeek || ['MON','TUE','WED','THU','FRI']).join(', ')}${cats}${siteTxt}${tzTxt}`;
       wrap.append(name, sm); label.append(wrap); row.append(label);
 
       const cb = document.createElement('input'); cb.type = 'checkbox'; cb.className = 'switch'; cb.setAttribute('aria-label', 'Toggle ' + sched.name);
@@ -857,11 +872,25 @@
     if(!days.length){ toast('Enter at least one valid day (MON–SUN)'); return null; }
 
     const defCats = (defaults.categories && defaults.categories.length ? defaults.categories : ['shorts','media']).join(',');
-    const catStr = await ask({title:'Categories to block', body:'Comma-separated keys: adult, media, shorts, wachan, tgsearch', input:'shorts,media', value:defCats, ok:'Save'});
+    const catStr = await ask({title:'Categories to block', body:'Comma-separated keys: adult, media, shorts, wachan, tgsearch', input:'shorts,media', value:defCats, ok:'Next'});
     if(typeof catStr !== 'string') return null;
     const categories = catStr.split(',').map(x => x.trim().toLowerCase()).filter(c => VALID_CATS.includes(c));
 
-    return { name: cleanName, startTime: m[1], endTime: m[3], daysOfWeek: days, categories, enabled: defaults.enabled !== undefined ? !!defaults.enabled : true };
+    const defSites = (defaults.sites && defaults.sites.length ? defaults.sites : []).join(',');
+    const sitesStr = await ask({title:'Schedule sites/keywords', body:'Optional. Comma-separated websites or keywords blocked only during this schedule (e.g. reddit.com, shopping). Leave empty for none.', input:'site or keyword', value:defSites, ok:'Next'});
+    if(typeof sitesStr !== 'string') return null;
+    const sites = sitesStr.split(',').map(x => x.trim().toLowerCase()).filter(Boolean).slice(0, 50);
+
+    const defTz = defaults.timeZone || (Intl.DateTimeFormat().resolvedOptions().timeZone || '');
+    const tzStr = await ask({title:'Time zone', body:'Optional IANA time zone for this schedule (e.g. Asia/Kolkata). Leave empty to use this device\u2019s default.', input:'UTC', value:defTz, ok:'Save'});
+    if(typeof tzStr !== 'string') return null;
+    const timeZone = tzStr.trim();
+    if(timeZone){
+      try{ new Intl.DateTimeFormat('en-US', { timeZone }); }
+      catch(e){ toast('Unknown time zone. Use an IANA id like Asia/Kolkata or UTC.'); return null; }
+    }
+
+    return { name: cleanName, startTime: m[1], endTime: m[3], daysOfWeek: days, categories, sites, timeZone, enabled: defaults.enabled !== undefined ? !!defaults.enabled : true };
   }
 
   async function addSchedule(){
@@ -1030,10 +1059,21 @@
         save(true); renderList();
       }catch(err){
         if(err.status === 403){
-          await ask({title:'Partner approval required', ok:'OK', cancel:false,
-            body:(err.message || 'Your Accountability Partner must approve this removal.')
-               + '\n\nAn approval email has been sent to your partner. The entry stays in place '
-               + 'until they approve it, and is untouched if they reject the request or it expires.'});
+          // The backend decides the mode: Friend -> partner email approval;
+          // Myself -> a persisted confirmation phrase + server-side waiting period.
+          try{
+            const st = await MFAuth.request('/accountability/blocklist/approval?listType='
+              + encodeURIComponent(mainTab) + '&itemType=' + encodeURIComponent(subTab)
+              + '&value=' + encodeURIComponent(val), 'GET');
+            if(st.mode === 'myself'){
+              await myselfDeleteFlow(st.featureKey, val, idx);
+            }else{
+              await ask({title:'Partner approval required', ok:'OK', cancel:false,
+                body:(err.message || 'Your Accountability Partner must approve this removal.')
+                   + '\n\nAn approval email has been sent to your partner. The entry stays in place '
+                   + 'until they approve it, and is untouched if they reject the request or it expires.'});
+            }
+          }catch(e2){ toast(e2.message || err.message); }
         }else{
           toast(err.message);
         }
@@ -1041,6 +1081,86 @@
       return;
     }
     currentItems().splice(idx, 1); save(true); renderList();
+  }
+
+  /* Friend -> Myself confirmation: phrase + server-side waiting period live in
+     ProtectedActionState, so refresh/restart cannot reset them. Returns true only
+     when the backend will accept the mode change on the next save. */
+  async function myselfModeSwitchFlow(){
+    const key = 'partner:mode:myself';
+    for(let attempt = 0; attempt < 3; attempt++){
+      let cur;
+      try{ cur = await MFAuth.request('/accountability/myself/status?actionKey=' + encodeURIComponent(key), 'GET'); }
+      catch(e){ toast(e.message); return false; }
+      if(cur.ready) return true;
+      let start;
+      try{ start = await MFAuth.request('/accountability/myself/start', 'POST', { actionKey: key }); }
+      catch(e){ toast(e.message); return false; }
+      const phrase = String(start.phrase || '');
+      const wait = Math.max(0, Number(start.remainingMillis) || 0);
+      const typed = await ask({title:'Confirm mode change', ok:'Confirm', cancelText:'Cancel',
+        body:'Switching to Myself mode requires the exact confirmation text'
+          + (wait > 0 ? ' and the server-side waiting period (' + fmtProtectionRemaining(wait) + ').' : '.')
+          + '\n\nType this exact phrase:\n\n' + phrase,
+        input:phrase});
+      if(typeof typed !== 'string') return false;
+      let out;
+      try{ out = await MFAuth.request('/accountability/myself/confirm', 'POST', { actionKey: key, phrase: typed }); }
+      catch(e){
+        if(/expired/i.test(e.message || '')) continue; // fresh phrase, same waiting period
+        toast(e.message); return false;
+      }
+      if(out.ready) return true;
+      await ask({title:'Confirmation accepted', ok:'OK', cancel:false,
+        body:'Your confirmation was accepted. The mode change completes after the waiting period ends ('
+          + fmtProtectionRemaining(Number(out.remainingMillis) || 0)
+          + '). Try switching to Myself again afterwards.'});
+      return false;
+    }
+    toast('Could not complete the confirmation. Try again.');
+    return false;
+  }
+
+  /* Myself-mode blocklist deletion: the phrase and waiting period live on the
+     server (ProtectedActionState), so refresh/restart cannot reset them. */
+  async function myselfDeleteFlow(featureKey, val, idx){
+    const q = `?listType=${encodeURIComponent(mainTab)}&itemType=${encodeURIComponent(subTab)}&value=${encodeURIComponent(val)}`;
+    const retryDelete = async () => {
+      try{
+        const res = await MFAuth.request('/blocklist' + q, 'DELETE');
+        if(res && res.lists) state.lists = res.lists; else currentItems().splice(idx, 1);
+        save(true); renderList(); toast('Removed'); return true;
+      }catch(e){ toast(e.message); return false; }
+    };
+    for(let attempt = 0; attempt < 3; attempt++){
+      let cur;
+      try{ cur = await MFAuth.request('/accountability/myself/status?actionKey=' + encodeURIComponent(featureKey), 'GET'); }
+      catch(e){ toast(e.message); return; }
+      if(cur.ready){ await retryDelete(); return; }
+      let start;
+      try{ start = await MFAuth.request('/accountability/myself/start', 'POST', { actionKey: featureKey }); }
+      catch(e){ toast(e.message); return; }
+      const phrase = String(start.phrase || '');
+      const wait = Math.max(0, Number(start.remainingMillis) || 0);
+      const typed = await ask({title:'Confirm deletion', ok:'Confirm', cancelText:'Cancel',
+        body:'Removing “' + val + '” from the Blocklist requires your Myself confirmation'
+          + (wait > 0 ? ' and the server-side waiting period (' + fmtProtectionRemaining(wait) + ').' : '.')
+          + '\n\nType this exact phrase:\n\n' + phrase,
+        input:phrase});
+      if(typeof typed !== 'string') return;
+      let out;
+      try{ out = await MFAuth.request('/accountability/myself/confirm', 'POST', { actionKey: featureKey, phrase: typed }); }
+      catch(e){
+        if(/expired/i.test(e.message || '')) continue; // fresh phrase, same waiting period
+        toast(e.message); return;
+      }
+      if(out.ready){ await retryDelete(); return; }
+      await ask({title:'Confirmation accepted', ok:'OK', cancel:false,
+        body:'Your confirmation was accepted. “' + val + '” stays in the Blocklist until the waiting period ends ('
+          + fmtProtectionRemaining(Number(out.remainingMillis) || 0) + ').'});
+      return;
+    }
+    toast('Could not complete the confirmation. Try again.');
   }
 
   /* ---------- Account ---------- */
@@ -1328,6 +1448,81 @@
     proceed(); // anonymous accept/reject via secure token — no account needed
   }
 
+  function completeLogout(){
+    state = clone(DEFAULTS);
+    try{ localStorage.removeItem(KEY); }catch(e){}
+    restoreFocusTimer();
+    setMsg('authErr'); setMsg('authOk');
+    renderBlocking(); renderList(); renderFocus(); renderAccount();
+    toast('Logged out');
+  }
+
+  /* Protected logout (API mode). Returns true only when the server session is
+     actually gone — never clears local credentials while a request is pending. */
+  async function protectedLogout(){
+    let st;
+    try{ st = await MFAuth.request('/auth/logout/status', 'GET'); }
+    catch(e){ toast(e.message || 'Could not check the logout status.'); return false; }
+    if(st.loggedOut) return true;
+    if(!st.protectionActive){
+      try{ await MFAuth.logout(); return true; }
+      catch(e){ toast(e.message || 'Logout failed.'); return false; }
+    }
+    if(st.mode === 'friend'){
+      try{ await MFAuth.request('/auth/logout/request', 'POST', {}); }
+      catch(e){ toast(e.message || 'The logout approval request could not be sent.'); return false; }
+      // Poll until the partner's approval is applied server-side (or the session dies).
+      const poll = setInterval(async () => {
+        try{
+          const s = await MFAuth.request('/auth/logout/status', 'GET');
+          if(s.loggedOut){ clearInterval(poll); completeLogout(); }
+        }catch(e){
+          if(e.status === 401){ clearInterval(poll); completeLogout(); }
+        }
+      }, 5000);
+      await ask({title:'Logout needs partner approval', ok:'OK', cancel:false,
+        body:'Uninstall Protection is active, so logging out requires your Accountability Partner\u2019s approval. '
+          + 'An approval request was emailed to them.\n\nYour session stays active until they approve — '
+          + 'this page signs you out automatically once it is applied.'});
+      return false;
+    }
+    // Myself mode: server-issued phrase + authoritative waiting period.
+    let req;
+    try{ req = await MFAuth.request('/auth/logout/request', 'POST', {}); }
+    catch(e){ toast(e.message || 'The logout confirmation could not be started.'); return false; }
+    if(req.loggedOut) return true;
+    for(let attempt = 0; attempt < 3; attempt++){
+      let start = req;
+      if(attempt > 0){
+        try{ start = await MFAuth.request('/auth/logout/request', 'POST', {}); }
+        catch(e){ toast(e.message); return false; }
+      }
+      const phrase = String(start.phrase || '');
+      if(!phrase){ toast('No confirmation phrase was issued. Try again.'); return false; }
+      const wait = Math.max(0, Number(start.remainingMillis) || 0);
+      const typed = await ask({title:'Confirm logout', ok:'Confirm logout', cancelText:'Cancel',
+        body:'Uninstall Protection is active, so logging out requires your Myself confirmation'
+          + (wait > 0 ? ' and the server-side waiting period (' + fmtProtectionRemaining(wait) + ').' : '.')
+          + '\n\nType this exact phrase:\n\n' + phrase,
+        input:phrase});
+      if(typeof typed !== 'string') return false;
+      let out;
+      try{ out = await MFAuth.request('/auth/logout/confirm', 'POST', { phrase: typed }); }
+      catch(e){
+        if(/expired/i.test(e.message || '')) continue; // fresh phrase, same waiting period
+        toast(e.message); return false;
+      }
+      if(out.loggedOut) return true;
+      await ask({title:'Confirmation accepted', ok:'OK', cancel:false,
+        body:'Your confirmation was accepted, but the waiting period is still running ('
+          + fmtProtectionRemaining(Number(out.remainingMillis) || 0)
+          + '). The session logs out automatically once it ends — start logout again afterwards for a fresh phrase.'});
+      return false;
+    }
+    toast('Could not complete the confirmation. Try again.');
+    return false;
+  }
+
   function init(){
     $('dlgBody').style.whiteSpace = 'pre-line';
     $('year').textContent = new Date().getFullYear();
@@ -1383,13 +1578,14 @@
       friendsData = null;
       if(partnerPollTimer){ clearInterval(partnerPollTimer); partnerPollTimer = null; }
       authMode = 'signup';
-      await MFAuth.logout();
-      state = clone(DEFAULTS);
-      try{ localStorage.removeItem(KEY); }catch(e){}
-      restoreFocusTimer();
-      setMsg('authErr'); setMsg('authOk');
-      renderBlocking(); renderList(); renderFocus(); renderAccount();
-      toast('Logged out');
+      // While Uninstall Protection is ON, logout itself is a protected action:
+      // Friend mode needs partner approval, Myself mode needs the phrase + wait.
+      // The backend decides; this UI only drives the flow. Local mode is unaffected.
+      if(isApiAuthed() && !(await protectedLogout())){
+        renderBlocking(); renderAccount();
+        return; // still signed in — approval or waiting period is pending
+      }
+      completeLogout();
     };
     $('btnDeleteAcct').onclick = async () => {
       if(!(await ask({title:'Delete account', body:'This permanently deletes your account. This cannot be undone.', ok:'Delete'}))) return;

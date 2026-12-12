@@ -165,7 +165,15 @@
     },
 
     async logout() {
-      if (API) { try { await call('/auth/logout', 'POST'); } catch (e) {} drop(TOKEN); drop(USER); drop('mindfort.v2'); }
+      if (API) {
+        try { await call('/auth/logout', 'POST'); }
+        catch (e) {
+          // 403 = protection still active (partner approval / Myself wait pending):
+          // keep the local session so the user is NOT signed out prematurely.
+          if (e && e.status === 403) throw e;
+        }
+        drop(TOKEN); drop(USER); drop('mindfort.v2');
+      }
       else drop(SESSION);
       user = null;
     },

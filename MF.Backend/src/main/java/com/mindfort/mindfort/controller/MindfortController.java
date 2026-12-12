@@ -388,6 +388,24 @@ public class MindfortController {
         return service.verifyMyselfChallenge(requireUser(auth), body.get("featureKey"), body.get("response"));
     }
 
+    /** Status of a persisted Myself challenge/waiting period for one action key. */
+    @GetMapping("/accountability/myself/status")
+    public Map<String, Object> myselfActionStatus(Authentication auth, @RequestParam String actionKey) {
+        return service.myselfActionStatus(requireUser(auth), actionKey);
+    }
+
+    /** Start (or resume) a Myself confirmation for a protected action key. */
+    @PostMapping("/accountability/myself/start")
+    public Map<String, Object> startMyselfAction(Authentication auth, @RequestBody Map<String, String> body) {
+        return service.startMyselfAction(requireUser(auth), body.get("actionKey"));
+    }
+
+    /** Submit the exact phrase for a Myself action; waiting period stays server-side. */
+    @PostMapping("/accountability/myself/confirm")
+    public Map<String, Object> confirmMyselfAction(Authentication auth, @RequestBody Map<String, String> body) {
+        return service.confirmMyselfAction(requireUser(auth), body.get("actionKey"), body.get("phrase"));
+    }
+
     @PostMapping("/accountability/delay/cancel")
     public Map<String, Object> cancelDelay(Authentication auth, @RequestBody Map<String, String> body) {
         return service.cancelDelay(requireUser(auth), body.get("featureKey"));

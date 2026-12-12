@@ -23,6 +23,7 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
 import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.*;
 import java.util.regex.Pattern;
@@ -36,11 +37,11 @@ public class MindfortService {
     private static final Pattern TIME_RE = Pattern.compile("^([01]\\d|2[0-3]):[0-5]\\d$");
     private static final Set<String> VALID_TOGGLES = Set.of(
             "adult", "media", "shorts", "wachan", "tgsearch", "gambling",
-            "uninstall", "browsers", "newapps"
+            "uninstall"
     );
     private static final List<String> CATEGORY_ORDER = List.of(
             "adult", "media", "shorts", "wachan", "tgsearch", "gambling",
-            "uninstall", "browsers", "newapps"
+            "uninstall"
     );
     private static final Set<String> VALID_PARTNER_MODES = Set.of("", "friend", "myself", "timedelay");
     private static final Set<String> VALID_DAYS = Set.of("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN");
@@ -52,21 +53,26 @@ public class MindfortService {
     private static final int MAX_PASSWORD_LENGTH = 128;
     private static final int MAX_LIST_ITEMS = 200;
     private static final int MAX_LABEL_LENGTH = 80;
-    private static final int MAX_FEATURE_KEY_LENGTH = 60;
+    private static final int MAX_FEATURE_KEY_LENGTH = 80;
     private static final int MAX_TARGET_LENGTH = 500;
 
     /** Single outstanding request key for "remove my Accountability Partner". */
     private static final String PARTNER_REMOVE_KEY = "partner:remove";
+    /** Single outstanding request key for an accountability-mode change. */
+    private static final String MODE_SWITCH_KEY = "partner:mode";
+    /** Myself-confirmation action key required before Friend -> Myself. */
+    private static final String MODE_TO_MYSELF_KEY = "partner:mode:myself";
     /** Feature key used by the uninstall-protection disable flow. */
     private static final String UNINSTALL_KEY = "uninstall";
     private static final int DEFAULT_UNINSTALL_WAIT_MINUTES = 1440;
     private static final int MAX_UNINSTALL_WAIT_MINUTES = 10080; // 7 days
     private static final int SELF_CHALLENGE_LENGTH = 32;
     private static final long SELF_CHALLENGE_TTL_MS = 15L * 60 * 1000;
+    private static final String CODE_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz";
 
     /**
-     * Word pool for the randomised "Myself" confirmation phrase. A fresh phrase is built
-     * from this pool on every attempt, so a single hardcoded value can never be reused.
+     * Expanded vocabulary pools for the randomised "Myself" confirmation phrase.
+     * Multiple templates + large word pools prevent repetitive or predictable phrases.
      */
     private static final String[] CONFIRM_WORDS = {
             "anchor", "amber", "arbor", "aspen", "atlas", "aurora", "basalt", "beacon",
@@ -80,7 +86,24 @@ public class MindfortService {
             "pine", "prism", "quarry", "quartz", "raven", "reef", "ridge", "river",
             "saffron", "sage", "sapphire", "shale", "sierra", "slate", "sonnet", "spruce",
             "summit", "talon", "thistle", "timber", "topaz", "tundra", "valley", "vertex",
-            "willow", "zenith", "zephyr"
+            "willow", "zenith", "zephyr", "acorn", "alder", "anvil", "archway", "banyan",
+            "bastion", "boulder", "brook", "canopy", "cascade", "cavern", "chisel", "cliff",
+            "compass", "crest", "cypress", "dagger", "dusk", "estuary", "fable", "fjord",
+            "fountain", "gale", "geyser", "gorge", "horizon", "island", "kelp", "lagoon",
+            "laurel", "lichen", "lighthouse", "monolith", "moraine", "nebula", "orchard",
+            "outpost", "palisade", "parapet", "peninsula", "pinnacle", "plateau", "portico"
+    };
+
+    private static final String[] CONFIRM_ADJECTIVES = {
+            "steady", "clear", "calm", "bold", "firm", "bright", "silent", "patient",
+            "focused", "guarded", "resolute", "mindful", "grounded", "honest", "watchful",
+            "anchored", "balanced", "deliberate", "vigilant", "unshaken", "alert", "strong",
+            "quiet", "decisive", "present", "careful", "disciplined", "constant", "lucid"
+    };
+
+    private static final String[] CONFIRM_VERBS = {
+            "protect", "guard", "keep", "hold", "verify", "confirm", "honor", "defend",
+            "anchor", "preserve", "sustain", "uphold", "choose", "commit", "pause"
     };
 
     // Best-effort domain list only. It is not exhaustive and is not a substitute for
@@ -115,6 +138,7 @@ public class MindfortService {
     private final FriendInvitationRepository friendRepo;
     private final ApprovalRequestRepository approvalRepo;
     private final EmailInvitationRepository emailInviteRepo;
+    private final ProtectedActionStateRepository protectedActionRepo;
     private final PasswordEncoder passwordEncoder;
     private final EmailService emailService;
     private final ExternalListService externalListService;
@@ -167,6 +191,12 @@ public class MindfortService {
     @Value("${mindfort.approval.max-pending:5}")
     private long approvalMaxPending = 5;
 
+    @Value("${mindfort.approval.request-window-minutes:15}")
+    private long approvalRequestWindowMinutes = 15;
+
+    @Value("${mindfort.approval.max-requests-per-window:20}")
+    private long approvalMaxRequestsPerWindow = 20;
+
     @Value("${mindfort.public-base-url:http://localhost:8080}")
     private String publicBaseUrl = "http://localhost:8080";
 
@@ -182,6 +212,7 @@ public class MindfortService {
             FriendInvitationRepository friendRepo,
             ApprovalRequestRepository approvalRepo,
             EmailInvitationRepository emailInviteRepo,
+            ProtectedActionStateRepository protectedActionRepo,
             PasswordEncoder passwordEncoder,
             EmailService emailService,
             ExternalListService externalListService,
@@ -198,6 +229,7 @@ public class MindfortService {
         this.friendRepo = friendRepo;
         this.approvalRepo = approvalRepo;
         this.emailInviteRepo = emailInviteRepo;
+        this.protectedActionRepo = protectedActionRepo;
         this.passwordEncoder = passwordEncoder;
         this.emailService = emailService;
         this.externalListService = externalListService;
@@ -515,9 +547,159 @@ public class MindfortService {
 
     @Transactional
     public void logout(String token) {
-        if (token != null && !token.isBlank()) {
-            sessionRepo.deleteById(token);
+        if (token == null || token.isBlank()) {
+            return;
         }
+        Optional<UserSession> sess = sessionRepo.findByTokenAndExpiresAtAfter(token, Instant.now());
+        if (sess.isEmpty()) {
+            sessionRepo.deleteById(token);
+            return;
+        }
+        logout(sess.get().getUser(), token, null);
+    }
+
+    @Transactional
+    public Map<String, Object> logout(AppUser user, String token, String baseUrlOverride) {
+        if (token == null || token.isBlank()) {
+            return Map.of("ok", true, "loggedOut", true);
+        }
+        UserPreferences prefs = getOrCreatePrefs(user);
+        refreshExpiredProtection(prefs);
+        completeReadyApprovedActions(user);
+        if (!isProtectionLocked(prefs)) {
+            sessionRepo.deleteById(token);
+            return Map.of("ok", true, "loggedOut", true);
+        }
+
+        String sessionHash = sha256Hex(token);
+        String featureKey = logoutFeatureKey(sessionHash);
+        String mode = effectiveDisableMode(prefs);
+        if ("friend".equals(mode)) {
+            Map<String, Object> approval = createApprovalInNewTx(user,
+                    "Log out of your MindFort session",
+                    featureKey, ApprovalRequest.Action.LOGOUT, sessionHash, "session", baseUrlOverride);
+            boolean duplicate = Boolean.TRUE.equals(approval.get("duplicate"));
+            String msg = duplicate
+                    ? "Your Accountability Partner must approve before you can log out. An approval request is already pending."
+                    : "Your Accountability Partner must approve before you can log out.";
+            throw new ApiException(HttpStatus.FORBIDDEN, msg);
+        }
+
+        // Myself mode: require exact confirmation + server-side waiting period.
+        if (tryConsumeReadyMyselfAction(user, featureKey)) {
+            sessionRepo.deleteById(token);
+            return Map.of("ok", true, "loggedOut", true);
+        }
+        throw new ApiException(HttpStatus.FORBIDDEN,
+                "Complete the Myself confirmation and waiting period before logging out.");
+    }
+
+    @Transactional
+    public Map<String, Object> logoutStatus(AppUser user, String token) {
+        UserPreferences prefs = getOrCreatePrefs(user);
+        refreshExpiredProtection(prefs);
+        completeReadyApprovedActions(user);
+        boolean locked = isProtectionLocked(prefs);
+        String mode = effectiveDisableMode(prefs);
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("protectionActive", locked);
+        res.put("mode", mode);
+        res.put("serverNowMillis", System.currentTimeMillis());
+        if (!locked || token == null || token.isBlank()) {
+            res.put("status", "none");
+            res.put("pending", false);
+            res.put("loggedOut", token != null && !token.isBlank() && sessionRepo.findById(token).isEmpty());
+            return res;
+        }
+        if (sessionRepo.findById(token).isEmpty()) {
+            res.put("status", "executed");
+            res.put("pending", false);
+            res.put("loggedOut", true);
+            return res;
+        }
+        String featureKey = logoutFeatureKey(sha256Hex(token));
+        if ("friend".equals(mode)) {
+            res.putAll(approvalStatus(user, featureKey));
+            res.put("pending", "pending".equals(res.get("status")));
+            res.put("waitMinutes", effectiveFriendWaitMinutes(prefs));
+            res.put("loggedOut", "executed".equals(res.get("rawStatus")) && sessionRepo.findById(token).isEmpty());
+        } else {
+            res.putAll(myselfActionStatus(user, prefs, featureKey));
+            res.put("loggedOut", false);
+        }
+        return res;
+    }
+
+    @Transactional
+    public Map<String, Object> startLogout(AppUser user, String token, String baseUrlOverride) {
+        if (token == null || token.isBlank()) {
+            throw new ApiException(HttpStatus.UNAUTHORIZED, "Authentication required.");
+        }
+        UserPreferences prefs = getOrCreatePrefs(user);
+        refreshExpiredProtection(prefs);
+        completeReadyApprovedActions(user);
+        if (!isProtectionLocked(prefs)) {
+            sessionRepo.deleteById(token);
+            return Map.of("ok", true, "loggedOut", true, "protectionActive", false);
+        }
+        String sessionHash = sha256Hex(token);
+        String featureKey = logoutFeatureKey(sessionHash);
+        String mode = effectiveDisableMode(prefs);
+        if ("friend".equals(mode)) {
+            Map<String, Object> res = new LinkedHashMap<>(requestApproval(user,
+                    "Log out of your MindFort session",
+                    featureKey, ApprovalRequest.Action.LOGOUT, sessionHash, "session", baseUrlOverride));
+            res.put("mode", "friend");
+            res.put("loggedOut", false);
+            res.put("protectionActive", true);
+            return res;
+        }
+        Map<String, Object> res = new LinkedHashMap<>(startMyselfAction(user, prefs, featureKey));
+        res.put("mode", "myself");
+        res.put("loggedOut", false);
+        res.put("protectionActive", true);
+        return res;
+    }
+
+    @Transactional
+    public Map<String, Object> confirmLogout(AppUser user, String token, String phrase) {
+        if (token == null || token.isBlank()) {
+            throw new ApiException(HttpStatus.UNAUTHORIZED, "Authentication required.");
+        }
+        UserPreferences prefs = getOrCreatePrefs(user);
+        refreshExpiredProtection(prefs);
+        if (!isProtectionLocked(prefs)) {
+            sessionRepo.deleteById(token);
+            return Map.of("confirmed", true, "loggedOut", true);
+        }
+        if (!"myself".equals(effectiveDisableMode(prefs))) {
+            throw new ApiException(HttpStatus.CONFLICT,
+                    "Your Accountability Partner must approve before you can log out.");
+        }
+        String featureKey = logoutFeatureKey(sha256Hex(token));
+        Map<String, Object> out = confirmMyselfAction(user, prefs, featureKey, phrase, true);
+        if (Boolean.TRUE.equals(out.get("ready"))) {
+            sessionRepo.deleteById(token);
+            out.put("loggedOut", true);
+        } else {
+            out.put("loggedOut", false);
+        }
+        return out;
+    }
+
+    private static String logoutFeatureKey(String sessionHash) {
+        return "logout:" + sessionHash.substring(0, 32);
+    }
+
+    @Transactional
+    public void deleteAccountProtected(AppUser user) {
+        UserPreferences prefs = getOrCreatePrefs(user);
+        refreshExpiredProtection(prefs);
+        if (isProtectionLocked(prefs)) {
+            throw new ApiException(HttpStatus.FORBIDDEN,
+                    "Disable Uninstall Protection before deleting your account.");
+        }
+        deleteAccount(user);
     }
 
     @Transactional
@@ -530,6 +712,7 @@ public class MindfortService {
         focusRepo.deleteByUserId(uid);
         scheduleRepo.deleteByUserId(uid);
         ruleRepo.deleteByUserId(uid);
+        protectedActionRepo.deleteByUserId(uid);
         friendRepo.deleteByInviterIdOrInviteeId(uid, uid);
         approvalRepo.deleteByRequesterIdOrApproverId(uid, uid);
         emailInviteRepo.deleteByInviterId(uid);
@@ -553,6 +736,8 @@ public class MindfortService {
     public Map<String, Object> getUserData(AppUser user) {
         UserPreferences prefs = getOrCreatePrefs(user);
         refreshExpiredProtection(prefs);
+        completeReadyApprovedActions(user);
+        prefs = getOrCreatePrefs(user);
         return buildUserState(user, prefs);
     }
 
@@ -564,6 +749,8 @@ public class MindfortService {
         }
         UserPreferences prefs = getOrCreatePrefs(user);
         refreshExpiredProtection(prefs);
+        completeReadyApprovedActions(user);
+        prefs = getOrCreatePrefs(user);
 
         if (body.get("toggles") instanceof Map<?, ?> rawToggles) {
             Map<String, Boolean> current = decodeBooleanMap(prefs.getTogglesJson());
@@ -602,78 +789,164 @@ public class MindfortService {
             String nextEmail = "friend".equals(pm)
                     ? normalizeEmail(body.get("partnerEmail") == null ? "" : String.valueOf(body.get("partnerEmail")))
                     : "";
-            if (isProtectionLocked(prefs)
-                    && (!pm.equals(prevMode)
-                        || !nextEmail.equalsIgnoreCase(prevEmail))) {
-                authorizeProtectedDisable(user, prefs, "partner");
+            boolean modeOrEmailChanged = !pm.equals(prevMode) || !nextEmail.equalsIgnoreCase(prevEmail);
+            if (modeOrEmailChanged) {
+                // Accountability Partner -> Myself always requires the exact server-issued
+                // confirmation text first (single-use grant or confirmed+elapsed state).
+                // When protection is ON this runs BEFORE the partner approval below, so
+                // both requirements must be satisfied and neither can be bypassed by API.
+                if ("friend".equals(prevMode) && "myself".equals(pm)
+                        && !tryConsumeReadyMyselfAction(user, MODE_TO_MYSELF_KEY)
+                        && !tryConsumeGrant(user, MODE_TO_MYSELF_KEY)) {
+                    throw new ApiException(HttpStatus.FORBIDDEN,
+                            "Switching to Myself mode requires the exact confirmation text. "
+                                    + "Start the Myself confirmation for this mode change first.");
+                }
+                if ("friend".equals(prevMode) && isProtectionLocked(prefs)) {
+                    if (!"friend".equals(pm)) {
+                        // Friend -> Myself/TimeDelay/none while protection is ON requires the
+                        // partner's approval. The request is action- and target-specific; the
+                        // stored mode is only changed when the partner approves it, so a pending
+                        // request, a rejection, or an expiry all retain the existing mode.
+                        // REQUIRES_NEW: the CONFLICT thrown below rolls back this
+                        // settings write, but the approval request + emailed token
+                        // must survive it.
+                        Map<String, Object> approval = createApprovalInNewTx(user,
+                                "Switch accountability mode from Friend to "
+                                        + (pm.isEmpty() ? "no partner" : pm),
+                                MODE_SWITCH_KEY, ApprovalRequest.Action.MODE_SWITCH,
+                                pm, "partner_mode", null);
+                        String detail = Boolean.TRUE.equals(approval.get("duplicate"))
+                                ? "A mode-change approval request is already pending."
+                                : "An approval request was emailed to your Accountability Partner.";
+                        throw new ApiException(HttpStatus.CONFLICT,
+                                "Your Accountability Partner must approve this mode change. " + detail
+                                        + " The current mode stays active until they respond.");
+                    }
+                    if (!nextEmail.equalsIgnoreCase(prevEmail)) {
+                        throw new ApiException(HttpStatus.FORBIDDEN,
+                                "Changing the configured partner requires removing the current partner first.");
+                    }
+                }
+                if ("friend".equals(pm)) {
+                    validateEmail(nextEmail);
+                    if (nextEmail.equalsIgnoreCase(user.getEmail())) {
+                        throw new ApiException(HttpStatus.BAD_REQUEST, "Choose someone other than yourself.");
+                    }
+                    if (!hasAcceptedPartnership(user, nextEmail)) {
+                        throw new ApiException(HttpStatus.CONFLICT,
+                                "Your partner must accept a valid invitation before Friend mode can be activated.");
+                    }
+                }
+                if (isProtectionLocked(prefs) && !"friend".equals(prevMode)) {
+                    authorizeProtectedDisable(user, prefs, "partner");
+                }
+                if ("friend".equals(pm)) {
+                    if (!prevEmail.isEmpty() && !prevEmail.equalsIgnoreCase(nextEmail)) {
+                        disconnectPartnerLink(user, prevEmail);
+                    }
+                    prefs.setPartnerEmail(nextEmail);
+                } else {
+                    if ("friend".equals(prevMode) && !prevEmail.isEmpty()) {
+                        disconnectPartnerLink(user, prevEmail);
+                    }
+                    prefs.setPartnerEmail("");
+                }
+                prefs.setPartnerMode(pm);
             }
-            if ("friend".equals(pm)) {
-                String pe = nextEmail;
-                validateEmail(pe);
-                if (pe.equalsIgnoreCase(user.getEmail())) {
-                    throw new ApiException(HttpStatus.BAD_REQUEST, "Choose someone other than yourself.");
-                }
-                if (!prevEmail.isEmpty() && !prevEmail.equalsIgnoreCase(pe)) {
-                    disconnectPartnerLink(user, prevEmail);
-                }
-                prefs.setPartnerEmail(pe);
-            } else {
-                if ("friend".equals(prevMode) && !prevEmail.isEmpty()) {
-                    disconnectPartnerLink(user, prevEmail);
-                }
-                prefs.setPartnerEmail("");
-            }
-            prefs.setPartnerMode(pm);
         }
 
         if (body.get("screen") instanceof Map<?, ?> scr) {
             applyScreenValidation(prefs, scr);
         }
 
-        // The Uninstall-Protection waiting period is a pre-commitment: it may only be set
-        // while protection is OFF, so it can never be shortened to skip an active delay.
+        // Waiting periods are pre-commitments: they may only be lowered/edited while
+        // protection is OFF, so they can never be shortened to bypass an active delay.
         if (body.containsKey("uninstallDisableWaitMinutes") && !isProtectionLocked(prefs)) {
-            Object raw = body.get("uninstallDisableWaitMinutes");
-            int minutes;
-            try {
-                minutes = raw instanceof Number n ? n.intValue() : Integer.parseInt(String.valueOf(raw).trim());
-            } catch (RuntimeException ex) {
-                throw new ApiException(HttpStatus.BAD_REQUEST, "Waiting period must be a whole number of minutes.");
-            }
-            if (minutes < 0 || minutes > MAX_UNINSTALL_WAIT_MINUTES) {
-                throw new ApiException(HttpStatus.BAD_REQUEST,
-                        "Waiting period must be between 0 and " + MAX_UNINSTALL_WAIT_MINUTES + " minutes.");
-            }
+            int minutes = parseWaitMinutes(body.get("uninstallDisableWaitMinutes"));
             prefs.setUninstallDisableWaitMinutes(minutes);
+        }
+        if (body.containsKey("friendApprovalWaitMinutes") && !isProtectionLocked(prefs)) {
+            int minutes = parseWaitMinutes(body.get("friendApprovalWaitMinutes"));
+            prefs.setFriendApprovalWaitMinutes(minutes);
         }
 
         // pending.delay is server-managed only. Client-supplied values are ignored so
         // an accountability delay cannot be forged through the generic settings write.
 
-        prefs.setRuleVersion(Math.max(1L, prefs.getRuleVersion()) + 1L);
-        prefsRepo.save(prefs);
-
         if (body.get("lists") instanceof Map<?, ?> lists) {
             Map<String, BlockRule> previousRules = capturePreviousRules(user);
+            if (isProtectionLocked(prefs) && !previousRules.isEmpty()) {
+                Set<String> submittedKeys = collectSubmittedRuleKeys(lists);
+                for (String existingKey : previousRules.keySet()) {
+                    if (!submittedKeys.contains(existingKey)) {
+                        throw new ApiException(HttpStatus.FORBIDDEN,
+                                "Existing blocklist entries cannot be deleted through bulk save while Uninstall Protection is active.");
+                    }
+                }
+            }
+            prefs.setRuleVersion(Math.max(1L, prefs.getRuleVersion()) + 1L);
+            prefsRepo.save(prefs);
             ruleRepo.deleteByUserId(user.getId());
             ruleRepo.flush();
             saveRulesForType(user, lists.get("block"), BlockRule.ListType.BLOCK, previousRules);
             saveRulesForType(user, lists.get("white"), BlockRule.ListType.WHITE, previousRules);
+        } else {
+            prefs.setRuleVersion(Math.max(1L, prefs.getRuleVersion()) + 1L);
+            prefsRepo.save(prefs);
         }
 
         return buildUserState(user, prefs);
+    }
+
+    private static int parseWaitMinutes(Object raw) {
+        int minutes;
+        try {
+            minutes = raw instanceof Number n ? n.intValue() : Integer.parseInt(String.valueOf(raw).trim());
+        } catch (RuntimeException ex) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Waiting period must be a whole number of minutes.");
+        }
+        if (minutes < 0 || minutes > MAX_UNINSTALL_WAIT_MINUTES) {
+            throw new ApiException(HttpStatus.BAD_REQUEST,
+                    "Waiting period must be between 0 and " + MAX_UNINSTALL_WAIT_MINUTES + " minutes.");
+        }
+        return minutes;
+    }
+
+    private Set<String> collectSubmittedRuleKeys(Map<?, ?> lists) {
+        Set<String> keys = new HashSet<>();
+        collectKeysForList(lists.get("block"), BlockRule.ListType.BLOCK, keys);
+        collectKeysForList(lists.get("white"), BlockRule.ListType.WHITE, keys);
+        return keys;
+    }
+
+    private void collectKeysForList(Object rawMap, BlockRule.ListType listType, Set<String> out) {
+        if (!(rawMap instanceof Map<?, ?> m)) return;
+        collectKeysForItems(m.get("apps"), listType, BlockRule.ItemType.APP, out);
+        collectKeysForItems(m.get("sites"), listType, BlockRule.ItemType.SITE, out);
+    }
+
+    private void collectKeysForItems(Object rawList, BlockRule.ListType listType, BlockRule.ItemType itemType, Set<String> out) {
+        if (!(rawList instanceof List<?> items)) return;
+        for (Object item : items) {
+            String n = normalizeListItem(itemType, item == null ? "" : String.valueOf(item));
+            if (n != null) out.add(ruleKey(listType, itemType, n));
+        }
     }
 
     @Transactional
     public Map<String, Object> getSettings(AppUser user) {
         UserPreferences prefs = getOrCreatePrefs(user);
         refreshExpiredProtection(prefs);
+        completeReadyApprovedActions(user);
+        prefs = getOrCreatePrefs(user);
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("toggles", decodeBooleanMap(prefs.getTogglesJson()));
         res.put("screen", buildScreenMap(prefs));
         res.put("partnerMode", prefs.getPartnerMode());
         res.put("partnerEmail", prefs.getPartnerEmail());
         res.put("uninstallDisableWaitMinutes", prefs.getUninstallDisableWaitMinutes());
+        res.put("friendApprovalWaitMinutes", prefs.getFriendApprovalWaitMinutes());
         res.put("pending", buildPendingMap(prefs));
         res.put("uninstallProtection", buildProtectionMap(prefs));
         return res;
@@ -758,17 +1031,26 @@ public class MindfortService {
         return Math.min(minutes, MAX_UNINSTALL_WAIT_MINUTES);
     }
 
+    private int effectiveFriendWaitMinutes(UserPreferences prefs) {
+        int minutes = prefs.getFriendApprovalWaitMinutes();
+        if (minutes < 0) minutes = 0;
+        return Math.min(minutes, MAX_UNINSTALL_WAIT_MINUTES);
+    }
+
     /** Overview of the disable process so the UI can show the mode, wait time and status. */
     @Transactional
     public Map<String, Object> uninstallDisableStatus(AppUser user) {
         UserPreferences prefs = getOrCreatePrefs(user);
         refreshExpiredProtection(prefs);
+        completeReadyApprovedActions(user);
+        prefs = getOrCreatePrefs(user);
         boolean locked = isProtectionLocked(prefs);
         String mode = effectiveDisableMode(prefs);
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("protectionActive", locked);
         res.put("mode", mode);
-        res.put("waitMinutes", effectiveUninstallWaitMinutes(prefs));
+        res.put("waitMinutes", "friend".equals(mode) ? effectiveFriendWaitMinutes(prefs) : effectiveUninstallWaitMinutes(prefs));
+        res.put("serverNowMillis", System.currentTimeMillis());
         if (!locked) {
             res.put("pending", false);
             res.put("status", "none");
@@ -779,11 +1061,15 @@ public class MindfortService {
             res.put("pending", "pending".equals(res.get("status")));
         } else {
             Map<String, Object> pending = decodePendingSelfUninstall(prefs.getPendingSelfUninstallJson());
-            if (pending != null) {
-                long unlockAt = asLong(pending.get("unlockAt"));
+            Optional<ProtectedActionState> actionState =
+                    protectedActionRepo.findFirstByUserIdAndActionKeyAndUsedFalseOrderByIssuedAtDesc(user.getId(), UNINSTALL_KEY);
+            long unlockAt = pending != null ? asLong(pending.get("unlockAt"))
+                    : (actionState.map(s -> s.getUnlockAt().toEpochMilli()).orElse(0L));
+            if (unlockAt > 0) {
                 res.put("pending", true);
                 res.put("status", "pending");
                 res.put("unlockAt", unlockAt);
+                res.put("confirmed", actionState.map(ProtectedActionState::isConfirmed).orElse(false));
                 res.put("remainingMillis", Math.max(0, unlockAt - System.currentTimeMillis()));
             } else {
                 res.put("pending", false);
@@ -802,6 +1088,8 @@ public class MindfortService {
     public Map<String, Object> startUninstallDisable(AppUser user) {
         UserPreferences prefs = getOrCreatePrefs(user);
         refreshExpiredProtection(prefs);
+        completeReadyApprovedActions(user);
+        prefs = getOrCreatePrefs(user);
         if (!isProtectionLocked(prefs)) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Uninstall Protection is not active.");
         }
@@ -814,29 +1102,51 @@ public class MindfortService {
             return res;
         }
         long waitMinutes = effectiveUninstallWaitMinutes(prefs);
-        long now = System.currentTimeMillis();
-        Map<String, Object> existing = decodePendingSelfUninstall(prefs.getPendingSelfUninstallJson());
-        // Preserve an in-flight waiting period: a page refresh must not reset the clock.
-        long unlockAt = existing != null && asLong(existing.get("unlockAt")) > 0
-                ? asLong(existing.get("unlockAt"))
-                : now + waitMinutes * 60_000L;
-        String phrase = randomConfirmPhrase();
-        prefs.setPendingSelfUninstallJson(encodePendingSelfUninstall(
-                hashResetToken(phrase.toLowerCase(Locale.ROOT)), now, unlockAt));
+        Instant nowInstant = Instant.now();
+        long now = nowInstant.toEpochMilli();
+        Map<String, Object> existingJson = decodePendingSelfUninstall(prefs.getPendingSelfUninstallJson());
+        ProtectedActionState state = protectedActionRepo
+                .findFirstByUserIdAndActionKeyAndUsedFalseOrderByIssuedAtDesc(user.getId(), UNINSTALL_KEY)
+                .orElse(null);
+
+        // Preserve an in-flight waiting period: a page refresh, tab, or restart must not reset the clock.
+        long existingUnlock = existingJson != null && asLong(existingJson.get("unlockAt")) > 0
+                ? asLong(existingJson.get("unlockAt"))
+                : (state != null ? state.getUnlockAt().toEpochMilli() : 0L);
+        long unlockAt = existingUnlock > 0 ? existingUnlock : now + waitMinutes * 60_000L;
+
+        PhraseResult phraseResult = generateVariedPhrase(state == null ? null : state.getLastTemplateIdx());
+        String phraseHash = hashResetToken(phraseResult.phrase());
+
+        if (state == null) {
+            state = new ProtectedActionState();
+            state.setUserId(user.getId());
+            state.setActionKey(UNINSTALL_KEY);
+            state.setIssuedAt(nowInstant);
+            state.setUnlockAt(Instant.ofEpochMilli(unlockAt));
+        }
+        state.setChallengeHash(phraseHash);
+        state.setLastTemplateIdx(phraseResult.templateIdx());
+        state.setExpiresAt(nowInstant.plusMillis(SELF_CHALLENGE_TTL_MS));
+        protectedActionRepo.save(state);
+
+        prefs.setPendingSelfUninstallJson(encodePendingSelfUninstall(phraseHash, now, unlockAt));
         prefsRepo.save(prefs);
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("mode", "myself");
-        res.put("phrase", phrase);
+        res.put("phrase", phraseResult.phrase());
         res.put("waitMinutes", waitMinutes);
         res.put("unlockAt", unlockAt);
+        res.put("serverNowMillis", now);
         res.put("remainingMillis", Math.max(0, unlockAt - now));
         return res;
     }
 
     /**
-     * Verify the randomized phrase for myself mode. A correct phrase before the waiting
-     * period has elapsed keeps the protection on and reports the remaining time; only once
-     * the server-side unlock time has passed is the protection actually turned off.
+     * Verify the randomized phrase for myself mode. Exact character-for-character matching
+     * is enforced on the backend. A correct phrase before the waiting period has elapsed
+     * keeps the protection on and reports the remaining time; only once the server-side
+     * unlock time has passed is the protection actually turned off.
      */
     @Transactional
     public Map<String, Object> confirmUninstallDisable(AppUser user, String phrase) {
@@ -850,28 +1160,47 @@ public class MindfortService {
                     "Your Accountability Partner must approve this change.");
         }
         Map<String, Object> pending = decodePendingSelfUninstall(prefs.getPendingSelfUninstallJson());
-        if (pending == null) {
+        ProtectedActionState state = protectedActionRepo
+                .findFirstByUserIdAndActionKeyAndUsedFalseOrderByIssuedAtDesc(user.getId(), UNINSTALL_KEY)
+                .orElse(null);
+        if (pending == null && state == null) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Start the confirmation step first.");
         }
-        String submitted = phrase == null ? "" : phrase.trim().toLowerCase(Locale.ROOT);
-        String stored = String.valueOf(pending.get("hash"));
-        if (submitted.isEmpty() || !MessageDigest.isEqual(
+        String submitted = phrase == null ? "" : phrase.trim();
+        String stored = pending != null ? String.valueOf(pending.get("hash")) : state.getChallengeHash();
+        if (submitted.isEmpty() || stored == null || !MessageDigest.isEqual(
                 stored.getBytes(StandardCharsets.UTF_8),
                 hashResetToken(submitted).getBytes(StandardCharsets.UTF_8))) {
             throw new ApiException(HttpStatus.BAD_REQUEST,
-                    "The confirmation text did not match. Nothing was changed.");
+                    "The exact confirmation text did not match. Nothing was changed.");
         }
-        long unlockAt = asLong(pending.get("unlockAt"));
+        if (state != null && state.getExpiresAt() != null && state.getExpiresAt().isBefore(Instant.now())) {
+            throw new ApiException(HttpStatus.BAD_REQUEST,
+                    "Confirmation phrase expired. Request a new phrase and try again.");
+        }
+        long unlockAt = pending != null ? asLong(pending.get("unlockAt")) : state.getUnlockAt().toEpochMilli();
         long now = System.currentTimeMillis();
         if (now < unlockAt) {
+            if (state != null && !state.isConfirmed()) {
+                state.setConfirmed(true);
+                state.setConfirmedAt(Instant.now());
+                protectedActionRepo.save(state);
+            }
             Map<String, Object> res = new LinkedHashMap<>();
             res.put("confirmed", true);
             res.put("disabled", false);
             res.put("unlockAt", unlockAt);
+            res.put("serverNowMillis", now);
             res.put("remainingMillis", unlockAt - now);
             res.put("message", "Confirmation accepted. Uninstall Protection stays on until the "
                     + "waiting period ends.");
             return res;
+        }
+        if (state != null) {
+            state.setConfirmed(true);
+            state.setConfirmedAt(Instant.now());
+            state.setUsed(true);
+            protectedActionRepo.save(state);
         }
         Map<String, Boolean> toggles = decodeBooleanMap(prefs.getTogglesJson());
         toggles.put("uninstall", false);
@@ -887,15 +1216,62 @@ public class MindfortService {
         return res;
     }
 
-    /** A fresh, unpredictable confirmation phrase. Never a fixed value. */
-    private String randomConfirmPhrase() {
-        StringBuilder sb = new StringBuilder();
-        for (int i = 0; i < 4; i++) {
-            if (i > 0) sb.append('-');
-            sb.append(CONFIRM_WORDS[random.nextInt(CONFIRM_WORDS.length)]);
+    private record PhraseResult(String phrase, int templateIdx) {}
+
+    /**
+     * Generates a varied, unpredictable confirmation phrase across 6 distinct structures
+     * and large word pools, avoiding consecutive repetition of the same structure.
+     */
+    private PhraseResult generateVariedPhrase(Integer lastTemplateIdx) {
+        int templateCount = 6;
+        int idx = random.nextInt(templateCount);
+        if (lastTemplateIdx != null && idx == lastTemplateIdx) {
+            idx = (idx + 1 + random.nextInt(templateCount - 1)) % templateCount;
         }
-        sb.append('-').append(String.format("%04d", random.nextInt(10000)));
+        String w1 = pickWord(CONFIRM_WORDS);
+        String w2 = pickDistinctWord(CONFIRM_WORDS, w1);
+        String w3 = pickDistinctWord(CONFIRM_WORDS, w1, w2);
+        String adj = pickWord(CONFIRM_ADJECTIVES);
+        String verb = pickWord(CONFIRM_VERBS);
+        String code4 = randomAlphaNum(4);
+        String num3 = String.format("%03d", 100 + random.nextInt(900));
+        String num4 = String.format("%04d", random.nextInt(10000));
+
+        String phrase = switch (idx) {
+            case 0 -> capitalize(verb) + "-" + adj + "-" + w1 + "-" + num4;
+            case 1 -> "I " + verb + " " + adj + " " + w1 + " [" + code4 + "-" + num3 + "]";
+            case 2 -> capitalize(w1) + "/" + capitalize(adj) + "/" + num3 + "/" + capitalize(w2);
+            case 3 -> adj + "." + w1 + "." + w2 + "." + code4;
+            case 4 -> "Pause and " + verb + ": " + w1 + "-" + w2 + "-" + num3;
+            default -> verb + " " + w1 + " before " + w2 + " #" + code4 + num3;
+        };
+        return new PhraseResult(phrase, idx);
+    }
+
+    private String pickWord(String[] pool) {
+        return pool[random.nextInt(pool.length)];
+    }
+
+    private String pickDistinctWord(String[] pool, String... exclude) {
+        Set<String> ex = Set.of(exclude);
+        for (int i = 0; i < 12; i++) {
+            String candidate = pool[random.nextInt(pool.length)];
+            if (!ex.contains(candidate)) return candidate;
+        }
+        return pool[random.nextInt(pool.length)];
+    }
+
+    private String randomAlphaNum(int len) {
+        StringBuilder sb = new StringBuilder(len);
+        for (int i = 0; i < len; i++) {
+            sb.append(CODE_ALPHABET.charAt(random.nextInt(CODE_ALPHABET.length())));
+        }
         return sb.toString();
+    }
+
+    private static String capitalize(String s) {
+        if (s == null || s.isEmpty()) return "";
+        return Character.toUpperCase(s.charAt(0)) + s.substring(1);
     }
 
     private String encodePendingSelfUninstall(String phraseHash, long issuedAt, long unlockAt) {
@@ -926,14 +1302,19 @@ public class MindfortService {
         Map<String, Boolean> toggles = decodeBooleanMap(prefs.getTogglesJson());
         List<BlockingSchedule> userSchedules = scheduleRepo.findByUserIdOrderByCreatedAtAsc(user.getId());
         Set<String> scheduledCategories = new HashSet<>();
+        boolean anyScheduleUsesAdult = false;
         for (BlockingSchedule schedule : userSchedules) {
-            if (isScheduleActiveNow(schedule) && schedule.getCategories() != null) {
-                Arrays.stream(schedule.getCategories().split(","))
-                        .map(String::trim).filter(s -> !s.isEmpty()).forEach(scheduledCategories::add);
+            if (schedule.isEnabled() && schedule.getCategories() != null) {
+                List<String> cats = Arrays.stream(schedule.getCategories().split(","))
+                        .map(String::trim).filter(s -> !s.isEmpty()).toList();
+                if (cats.contains("adult")) anyScheduleUsesAdult = true;
+                if (isScheduleActiveNow(schedule)) {
+                    scheduledCategories.addAll(cats);
+                }
             }
         }
         Map<String, List<String>> adultFeedRules = externalListService != null
-                && (Boolean.TRUE.equals(toggles.get("adult")) || scheduledCategories.contains("adult"))
+                && (Boolean.TRUE.equals(toggles.get("adult")) || scheduledCategories.contains("adult") || anyScheduleUsesAdult)
                 ? externalListService.domainsForCategory("external_adult") : Map.of();
         int adultFeedDomainCount = adultFeedRules.values().stream().mapToInt(List::size).sum();
         Map<String, Long> userCategoryCounts = new HashMap<>();
@@ -1135,25 +1516,30 @@ public class MindfortService {
         // approval to remove one entry can never authorize removing a different one.
         UserPreferences prefs = getOrCreatePrefs(user);
         refreshExpiredProtection(prefs);
+        completeReadyApprovedActions(user);
         if (isProtectionLocked(prefs)) {
             String featureKey = blocklistFeatureKey(listType, itemType, target.getRuleValue());
-            boolean authorized = false;
-            try {
-                authorizeProtectedDisable(user, prefs, featureKey);
-                authorized = true;
-            } catch (ApiException notAuthorized) {
-                authorized = false;
-            }
-            if (!authorized) {
-                // Create + email a partner approval request for this specific rule only.
-                // The approval stores the rule's id, so approving it deletes exactly this
-                // rule and can never authorize removing a different blocklist entry.
-                createBlocklistApprovalRequestQuietly(user,
-                        "Remove \"" + target.getRuleValue() + "\" from the MindFort Blocklist",
-                        featureKey, target.getId());
-                throw new ApiException(HttpStatus.FORBIDDEN,
-                        "Your Accountability Protection is enabled. You need approval from your "
-                        + "Accountability Partner to remove this rule.");
+            String mode = effectiveDisableMode(prefs);
+            if ("friend".equals(mode)) {
+                if (!tryConsumeGrant(user, featureKey)) {
+                    // Create + email a partner approval request for this specific rule only.
+                    // The approval stores the rule's id, so approving it deletes exactly this
+                    // rule and can never authorize removing a different blocklist entry.
+                    Map<String, Object> req = createApprovalInNewTx(user,
+                            "Remove \"" + target.getRuleValue() + "\" from the MindFort Blocklist",
+                            featureKey, ApprovalRequest.Action.BLOCKLIST_DELETE, target.getId(), "block_rule", null);
+                    boolean duplicate = Boolean.TRUE.equals(req.get("duplicate"));
+                    String msg = duplicate
+                            ? "Your Accountability Partner must approve this deletion. An approval request is already pending."
+                            : "Your Accountability Partner must approve this deletion.";
+                    throw new ApiException(HttpStatus.FORBIDDEN, msg);
+                }
+            } else {
+                if (!tryConsumeReadyMyselfAction(user, featureKey) && !tryConsumeGrant(user, featureKey)) {
+                    throw new ApiException(HttpStatus.FORBIDDEN,
+                            "Myself confirmation and waiting period required before deleting \""
+                                    + target.getRuleValue() + "\".");
+                }
             }
         }
 
@@ -1182,25 +1568,30 @@ public class MindfortService {
         }
     }
 
-    private void createBlocklistApprovalRequestQuietly(AppUser user, String label, String featureKey, String ruleId) {
-        try {
-            TransactionTemplate template = new TransactionTemplate(transactionManager);
-            template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
-            template.executeWithoutResult(status -> requestApproval(user, label, featureKey,
-                    ApprovalRequest.Action.BLOCKLIST_DELETE, ruleId, "block_rule", null));
-        } catch (Exception ignored) {
-            // The approval email is best-effort; the delete stays blocked either way and the
-            // account-level partner status endpoints let the user retry.
-        }
+    private Map<String, Object> createApprovalInNewTx(AppUser user, String label, String featureKey,
+                                                      ApprovalRequest.Action action, String resourceId,
+                                                      String resourceType, String baseUrlOverride) {
+        TransactionTemplate template = new TransactionTemplate(transactionManager);
+        template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        return template.execute(status -> requestApproval(user, label, featureKey,
+                action, resourceId, resourceType, baseUrlOverride));
     }
 
     /** Status of a pending/approved partner request for one specific blocklist rule. */
-    @Transactional(readOnly = true)
+    @Transactional
     public Map<String, Object> blocklistApprovalStatus(AppUser user, String rawListType, String rawItemType, String value) {
         BlockRule.ListType listType = parseListType(rawListType);
         BlockRule.ItemType itemType = parseItemType(rawItemType);
         String key = blocklistFeatureKey(listType, itemType, value);
-        Map<String, Object> res = new LinkedHashMap<>(approvalStatus(user, key));
+        UserPreferences prefs = getOrCreatePrefs(user);
+        Map<String, Object> res = new LinkedHashMap<>();
+        if ("myself".equals(effectiveDisableMode(prefs)) && isProtectionLocked(prefs)) {
+            res.putAll(myselfActionStatus(user, prefs, key));
+            res.put("mode", "myself");
+        } else {
+            res.putAll(approvalStatus(user, key));
+            res.put("mode", "friend");
+        }
         res.put("featureKey", key);
         return res;
     }
@@ -1283,7 +1674,17 @@ public class MindfortService {
 
         List<BlockingSchedule> schedules = scheduleRepo.findByUserIdOrderByCreatedAtAsc(user.getId());
         for (BlockingSchedule sched : schedules) {
-            if (isScheduleActiveNow(sched) && sched.getCategories() != null && !sched.getCategories().isBlank()) {
+            if (!isScheduleActiveNow(sched)) continue;
+            if (sched.getSites() != null && !sched.getSites().isBlank()) {
+                for (String site : sched.getSites().split(",")) {
+                    String s = site.trim().toLowerCase();
+                    if (!s.isEmpty() && matchesSiteOrKeyword(s, cleanUrl, domain, false)) {
+                        return Map.of("blocked", true, "reason", "schedule_" + sched.getName(),
+                                "matchedRule", s, "screen", screen);
+                    }
+                }
+            }
+            if (sched.getCategories() != null && !sched.getCategories().isBlank()) {
                 for (String cat : sched.getCategories().split(",")) {
                     List<String> patterns = CATEGORY_DOMAINS.getOrDefault(cat.trim(), List.of());
                     if (patterns.stream().anyMatch(cleanUrl::contains)) {
@@ -1350,6 +1751,8 @@ public class MindfortService {
         sched.setEndTime(endTime);
         sched.setDaysOfWeek(joinDays(body.get("daysOfWeek")));
         sched.setCategories(joinCategories(body.get("categories")));
+        sched.setSites(joinScheduleSites(body.get("sites")));
+        sched.setTimeZone(normalizeTimeZone(body.get("timeZone")));
         sched.setEnabled(!Boolean.FALSE.equals(body.get("enabled")));
         BlockingSchedule saved = scheduleRepo.save(sched);
         bumpRuleVersion(user);
@@ -1368,6 +1771,7 @@ public class MindfortService {
         refreshExpiredProtection(protectionPrefs);
         if (isProtectionLocked(protectionPrefs) && sched.isEnabled()
                 && (body.containsKey("enabled") || body.containsKey("categories")
+                    || body.containsKey("sites") || body.containsKey("timeZone")
                     || body.containsKey("startTime") || body.containsKey("endTime") || body.containsKey("daysOfWeek"))) {
             authorizeProtectedDisable(user, protectionPrefs, "sched_" + id);
         }
@@ -1394,6 +1798,12 @@ public class MindfortService {
         }
         if (body.containsKey("categories")) {
             sched.setCategories(joinCategories(body.get("categories")));
+        }
+        if (body.containsKey("sites")) {
+            sched.setSites(joinScheduleSites(body.get("sites")));
+        }
+        if (body.containsKey("timeZone")) {
+            sched.setTimeZone(normalizeTimeZone(body.get("timeZone")));
         }
         if (body.containsKey("enabled")) {
             sched.setEnabled(Boolean.TRUE.equals(body.get("enabled")));
@@ -1558,66 +1968,246 @@ public class MindfortService {
     public Map<String, Object> startDelay(AppUser user, String featureKey) {
         String key = (featureKey == null || featureKey.isBlank()) ? "partner" : featureKey.trim();
         if (key.length() > MAX_FEATURE_KEY_LENGTH) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "featureKey must be at most 60 characters.");
+            throw new ApiException(HttpStatus.BAD_REQUEST, "featureKey must be at most 80 characters.");
         }
         UserPreferences prefs = getOrCreatePrefs(user);
         Map<String, Long> delays = decodeLongMap(prefs.getPendingDelayJson());
-        long unlockAt = System.currentTimeMillis() + DELAY_MS;
+        long now = System.currentTimeMillis();
+        Long existingUnlock = delays.get(key);
+        // Never restart or shorten an in-flight waiting period on repeated requests.
+        long unlockAt = (existingUnlock != null && existingUnlock > 0) ? existingUnlock : (now + DELAY_MS);
         delays.put(key, unlockAt);
         prefs.setPendingDelayJson(encodeLongMap(delays));
         prefsRepo.save(prefs);
         bumpRuleVersion(user);
-        return Map.of("featureKey", key, "unlockAt", unlockAt);
+        return Map.of("featureKey", key, "unlockAt", unlockAt,
+                "serverNowMillis", now, "remainingMillis", Math.max(0, unlockAt - now));
+    }
+
+    private boolean tryConsumeGrant(AppUser user, String featureKey) {
+        String key = user.getId() + ":" + featureKey;
+        Long grant = myselfGrants.remove(key);
+        return grant != null && grant >= System.currentTimeMillis();
+    }
+
+    private boolean tryConsumeReadyMyselfAction(AppUser user, String actionKey) {
+        Optional<ProtectedActionState> opt =
+                protectedActionRepo.findFirstByUserIdAndActionKeyAndUsedFalseOrderByIssuedAtDesc(user.getId(), actionKey);
+        if (opt.isEmpty()) return false;
+        ProtectedActionState s = opt.get();
+        Instant now = Instant.now();
+        if (!s.isConfirmed() || now.isBefore(s.getUnlockAt())) {
+            return false;
+        }
+        s.setUsed(true);
+        protectedActionRepo.save(s);
+        return true;
+    }
+
+    @Transactional(readOnly = true)
+    public Map<String, Object> myselfActionStatus(AppUser user, String actionKey) {
+        // Read-only: never create prefs here. A missing row means defaults apply.
+        UserPreferences prefs = prefsRepo.findById(user.getId()).orElseGet(UserPreferences::new);
+        return myselfActionStatus(user, prefs, actionKey);
+    }
+
+    @Transactional(readOnly = true)
+    public Map<String, Object> myselfActionStatus(AppUser user, UserPreferences prefs, String actionKey) {
+        String key = requireFeatureKey(actionKey);
+        Optional<ProtectedActionState> opt =
+                protectedActionRepo.findFirstByUserIdAndActionKeyAndUsedFalseOrderByIssuedAtDesc(user.getId(), key);
+        int waitMinutes = effectiveUninstallWaitMinutes(prefs);
+        long now = System.currentTimeMillis();
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("actionKey", key);
+        res.put("waitMinutes", waitMinutes);
+        res.put("serverNowMillis", now);
+        if (opt.isEmpty()) {
+            res.put("status", "none");
+            res.put("pending", false);
+            res.put("confirmed", false);
+            res.put("ready", false);
+            res.put("remainingMillis", 0L);
+            return res;
+        }
+        ProtectedActionState s = opt.get();
+        long unlockAt = s.getUnlockAt().toEpochMilli();
+        long rem = Math.max(0L, unlockAt - now);
+        boolean ready = s.isConfirmed() && rem == 0L;
+        res.put("status", ready ? "ready" : "pending");
+        res.put("pending", true);
+        res.put("confirmed", s.isConfirmed());
+        res.put("ready", ready);
+        res.put("unlockAt", unlockAt);
+        res.put("remainingMillis", rem);
+        return res;
+    }
+
+    @Transactional
+    public Map<String, Object> startMyselfAction(AppUser user, String actionKey) {
+        UserPreferences prefs = getOrCreatePrefs(user);
+        refreshExpiredProtection(prefs);
+        return startMyselfAction(user, prefs, actionKey);
+    }
+
+    @Transactional
+    public Map<String, Object> startMyselfAction(AppUser user, UserPreferences prefs, String actionKey) {
+        String key = requireFeatureKey(actionKey);
+        long waitMinutes = isProtectionLocked(prefs) ? effectiveUninstallWaitMinutes(prefs) : 0L;
+        Instant now = Instant.now();
+        ProtectedActionState state = protectedActionRepo
+                .findFirstByUserIdAndActionKeyAndUsedFalseOrderByIssuedAtDesc(user.getId(), key)
+                .orElse(null);
+
+        // Preserve any existing waiting period so refreshes/tabs/restarts never reset it.
+        Instant unlockAt = (state != null && state.getUnlockAt() != null)
+                ? state.getUnlockAt()
+                : now.plus(waitMinutes, ChronoUnit.MINUTES);
+
+        PhraseResult phraseResult = generateVariedPhrase(state == null ? null : state.getLastTemplateIdx());
+        String phraseHash = hashResetToken(phraseResult.phrase());
+
+        if (state == null) {
+            state = new ProtectedActionState();
+            state.setUserId(user.getId());
+            state.setActionKey(key);
+            state.setIssuedAt(now);
+            state.setUnlockAt(unlockAt);
+        }
+        state.setChallengeHash(phraseHash);
+        state.setLastTemplateIdx(phraseResult.templateIdx());
+        state.setExpiresAt(now.plusMillis(SELF_CHALLENGE_TTL_MS));
+        protectedActionRepo.save(state);
+
+        long nowMs = now.toEpochMilli();
+        long unlockMs = unlockAt.toEpochMilli();
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("actionKey", key);
+        res.put("phrase", phraseResult.phrase());
+        res.put("waitMinutes", waitMinutes);
+        res.put("unlockAt", unlockMs);
+        res.put("serverNowMillis", nowMs);
+        res.put("remainingMillis", Math.max(0L, unlockMs - nowMs));
+        res.put("expiresAt", state.getExpiresAt().toEpochMilli());
+        return res;
+    }
+
+    @Transactional
+    public Map<String, Object> confirmMyselfAction(AppUser user, String actionKey, String phrase) {
+        UserPreferences prefs = getOrCreatePrefs(user);
+        refreshExpiredProtection(prefs);
+        return confirmMyselfAction(user, prefs, actionKey, phrase, false);
+    }
+
+    @Transactional
+    public Map<String, Object> confirmMyselfAction(AppUser user, UserPreferences prefs,
+                                                   String actionKey, String phrase, boolean consumeIfReady) {
+        String key = requireFeatureKey(actionKey);
+        ProtectedActionState state = protectedActionRepo
+                .findFirstByUserIdAndActionKeyAndUsedFalseOrderByIssuedAtDesc(user.getId(), key)
+                .orElseThrow(() -> new ApiException(HttpStatus.BAD_REQUEST, "Start the confirmation step first."));
+        Instant now = Instant.now();
+        if (state.getExpiresAt() == null || state.getExpiresAt().isBefore(now)) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Confirmation phrase expired. Request a new phrase.");
+        }
+        String submitted = phrase == null ? "" : phrase.trim();
+        if (submitted.isEmpty() || state.getChallengeHash() == null || !MessageDigest.isEqual(
+                state.getChallengeHash().getBytes(StandardCharsets.UTF_8),
+                hashResetToken(submitted).getBytes(StandardCharsets.UTF_8))) {
+            throw new ApiException(HttpStatus.BAD_REQUEST,
+                    "The exact confirmation text did not match. Nothing was changed.");
+        }
+        state.setConfirmed(true);
+        state.setConfirmedAt(now);
+
+        long unlockMs = state.getUnlockAt().toEpochMilli();
+        long nowMs = now.toEpochMilli();
+        boolean ready = !now.isBefore(state.getUnlockAt());
+        if (ready && consumeIfReady) {
+            state.setUsed(true);
+        }
+        protectedActionRepo.save(state);
+        if (ready && !consumeIfReady) {
+            myselfGrants.put(user.getId() + ":" + key, nowMs + 60_000L);
+        }
+
+        Map<String, Object> res = new LinkedHashMap<>();
+        res.put("confirmed", true);
+        res.put("ready", ready);
+        res.put("unlockAt", unlockMs);
+        res.put("serverNowMillis", nowMs);
+        res.put("remainingMillis", Math.max(0L, unlockMs - nowMs));
+        if (!ready) {
+            res.put("message", "Confirmation accepted. The action stays locked until the waiting period ends.");
+        }
+        return res;
     }
 
     private void authorizeProtectedDisable(AppUser user, UserPreferences prefs, String featureKey) {
         if (isProtectionLocked(prefs)) {
-            String key = user.getId() + ":" + featureKey;
-            Long grant = myselfGrants.remove(key);
-            if (grant != null && grant >= System.currentTimeMillis()) return;
+            if (tryConsumeReadyMyselfAction(user, featureKey) || tryConsumeGrant(user, featureKey)) return;
             throw new ApiException(HttpStatus.FORBIDDEN,
-                    "Uninstall protection is locked. Request partner authorization for this change.");
+                    "Uninstall protection is locked. Complete the required authorization for this change.");
         }
         if ("uninstall".equals(featureKey)) return;
         String mode = prefs.getPartnerMode();
         if (mode == null || mode.isBlank()) return;
-        String userFeature = user.getId() + ":" + featureKey;
-        long now = System.currentTimeMillis();
         if ("myself".equals(mode)) {
-            Long grant = myselfGrants.remove(userFeature);
-            if (grant == null || grant < now) throw new ApiException(HttpStatus.FORBIDDEN, "Complete the Myself challenge before disabling this feature.");
-            return;
+            if (tryConsumeReadyMyselfAction(user, featureKey) || tryConsumeGrant(user, featureKey)) return;
+            throw new ApiException(HttpStatus.FORBIDDEN, "Complete the Myself challenge before disabling this feature.");
         }
         if ("timedelay".equals(mode)) {
-            Long grant = myselfGrants.remove(userFeature);
-            if (grant == null || grant < now) throw new ApiException(HttpStatus.FORBIDDEN, "The 24-hour waiting period is still active.");
-            return;
+            if (tryConsumeGrant(user, featureKey)) return;
+            throw new ApiException(HttpStatus.FORBIDDEN, "The 24-hour waiting period is still active.");
         }
         if ("friend".equals(mode)) {
-            Long grant = myselfGrants.remove(userFeature);
-            if (grant == null || grant < now) throw new ApiException(HttpStatus.FORBIDDEN, "Friend approval is required before disabling this feature.");
+            if (tryConsumeGrant(user, featureKey)) return;
+            throw new ApiException(HttpStatus.FORBIDDEN, "Friend approval is required before disabling this feature.");
         }
     }
 
+    @Transactional
     public Map<String, Object> startMyselfChallenge(AppUser user, String featureKey) {
         String key = requireFeatureKey(featureKey);
-        String alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
-        StringBuilder challenge = new StringBuilder(18);
-        for (int i = 0; i < 18; i++) challenge.append(alphabet.charAt(random.nextInt(alphabet.length())));
-        long expiresAt = System.currentTimeMillis() + 60_000L;
-        myselfChallenges.put(user.getId() + ":" + key, new Object[]{challenge.toString(), expiresAt});
-        return Map.of("challenge", challenge.toString(), "expiresAt", expiresAt);
+        UserPreferences prefs = getOrCreatePrefs(user);
+        refreshExpiredProtection(prefs);
+        // When Uninstall Protection is active, issue a persistent challenge tied to the waiting period.
+        if (isProtectionLocked(prefs)) {
+            Map<String, Object> action = startMyselfAction(user, prefs, key);
+            Map<String, Object> res = new LinkedHashMap<>();
+            res.put("challenge", action.get("phrase"));
+            res.put("expiresAt", action.get("expiresAt"));
+            res.put("unlockAt", action.get("unlockAt"));
+            res.put("remainingMillis", action.get("remainingMillis"));
+            res.put("serverNowMillis", action.get("serverNowMillis"));
+            return res;
+        }
+        PhraseResult phraseResult = generateVariedPhrase(null);
+        long expiresAt = System.currentTimeMillis() + 120_000L;
+        myselfChallenges.put(user.getId() + ":" + key, new Object[]{phraseResult.phrase(), expiresAt});
+        return Map.of("challenge", phraseResult.phrase(), "expiresAt", expiresAt,
+                "serverNowMillis", System.currentTimeMillis());
     }
 
+    @Transactional
     public Map<String, Object> verifyMyselfChallenge(AppUser user, String featureKey, String response) {
         String key = requireFeatureKey(featureKey);
+        UserPreferences prefs = getOrCreatePrefs(user);
+        refreshExpiredProtection(prefs);
+        if (isProtectionLocked(prefs)) {
+            Map<String, Object> out = confirmMyselfAction(user, prefs, key, response, false);
+            Map<String, Object> res = new LinkedHashMap<>(out);
+            res.put("verified", Boolean.TRUE.equals(out.get("ready")));
+            return res;
+        }
         String mapKey = user.getId() + ":" + key;
         Object[] challenge = myselfChallenges.remove(mapKey);
         if (challenge == null || ((Number) challenge[1]).longValue() < System.currentTimeMillis()) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Challenge expired. Generate a new challenge.");
         }
         if (!(response instanceof String submitted) || !MessageDigest.isEqual(
-                ((String) challenge[0]).getBytes(StandardCharsets.UTF_8), submitted.getBytes(StandardCharsets.UTF_8))) {
+                ((String) challenge[0]).getBytes(StandardCharsets.UTF_8),
+                submitted.trim().getBytes(StandardCharsets.UTF_8))) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "The text did not match. Nothing was changed.");
         }
         myselfGrants.put(mapKey, System.currentTimeMillis() + 60_000L);
@@ -1972,7 +2562,15 @@ public class MindfortService {
 
     private boolean isScheduleActiveNow(BlockingSchedule sched) {
         if (!sched.isEnabled()) return false;
-        LocalDateTime now = LocalDateTime.now();
+        ZoneId zone;
+        try {
+            zone = (sched.getTimeZone() == null || sched.getTimeZone().isBlank())
+                    ? ZoneId.systemDefault() : ZoneId.of(sched.getTimeZone());
+        } catch (RuntimeException ex) {
+            zone = ZoneId.systemDefault();
+        }
+        ZonedDateTime zonedNow = ZonedDateTime.now(zone);
+        LocalDateTime now = zonedNow.toLocalDateTime();
         String today = now.getDayOfWeek().name().substring(0, 3);
         if (sched.getDaysOfWeek() != null && !sched.getDaysOfWeek().isBlank()) {
             List<String> days = Arrays.stream(sched.getDaysOfWeek().split(","))
@@ -2006,6 +2604,7 @@ public class MindfortService {
         res.put("pending", buildPendingMap(prefs));
         res.put("screen", buildScreenMap(prefs));
         res.put("uninstallProtection", buildProtectionMap(prefs));
+        res.put("modeSwitch", approvalStatus(user, MODE_SWITCH_KEY));
         res.put("schedules", getSchedules(user));
         res.put("focus", getActiveFocus(user));
         return res;
@@ -2034,6 +2633,8 @@ public class MindfortService {
         m.put("endTime", s.getEndTime());
         m.put("daysOfWeek", s.getDaysOfWeek().isBlank() ? List.of() : Arrays.asList(s.getDaysOfWeek().split(",")));
         m.put("categories", s.getCategories().isBlank() ? List.of() : Arrays.asList(s.getCategories().split(",")));
+        m.put("sites", s.getSites().isBlank() ? List.of() : Arrays.asList(s.getSites().split(",")));
+        m.put("timeZone", s.getTimeZone());
         m.put("enabled", s.isEnabled());
         m.put("createdAt", s.getCreatedAt().toString());
         return m;
@@ -2134,6 +2735,52 @@ public class MindfortService {
             return String.join(",", list.stream().map(String::valueOf).filter(VALID_TOGGLES::contains).toList());
         }
         return "";
+    }
+
+    /**
+     * Normalizes schedule-scoped sites/keywords into the stored comma-separated form.
+     * Accepts a JSON list or a comma-separated string; entries are trimmed, lowercased
+     * and deduplicated, and the result is bounded to the column size.
+     */
+    private String joinScheduleSites(Object raw) {
+        List<String> items = new ArrayList<>();
+        if (raw instanceof List<?> list) {
+            for (Object o : list) items.add(String.valueOf(o));
+        } else if (raw != null) {
+            items.addAll(Arrays.asList(String.valueOf(raw).split(",")));
+        }
+        LinkedHashSet<String> seen = new LinkedHashSet<>();
+        for (String item : items) {
+            String s = item.trim().toLowerCase(Locale.ROOT);
+            if (s.isEmpty()) continue;
+            if (s.length() > 200) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "Each schedule site/keyword must be at most 200 characters.");
+            }
+            seen.add(s);
+            if (seen.size() > 50) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "A schedule can hold at most 50 sites/keywords.");
+            }
+        }
+        String joined = String.join(",", seen);
+        if (joined.length() > 1000) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Schedule sites/keywords are too long.");
+        }
+        return joined;
+    }
+
+    /** Validates an IANA time-zone id; blank input clears the override (server default). */
+    private String normalizeTimeZone(Object raw) {
+        if (raw == null) return null;
+        String tz = String.valueOf(raw).trim();
+        if (tz.isEmpty()) return null;
+        if (tz.length() > 64) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Time zone must be at most 64 characters.");
+        }
+        try {
+            return ZoneId.of(tz).getId();
+        } catch (RuntimeException ex) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Unknown time zone. Use an IANA id like Asia/Kolkata.");
+        }
     }
 
     private Map<String, Boolean> decodeBooleanMap(String raw) {
@@ -3005,23 +3652,49 @@ public class MindfortService {
         if (key.length() > MAX_FEATURE_KEY_LENGTH) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid feature key.");
         }
-        if (approvalRepo.countByRequesterIdAndStatus(requester.getId(), ApprovalRequest.Status.PENDING)
-                >= approvalMaxPending) {
+        Instant now = Instant.now();
+        // Expire every stale PENDING row first: rejected, approved, executed, consumed and
+        // expired requests must never count as pending, and an expired link cannot be reused.
+        for (ApprovalRequest stale : approvalRepo.findByRequesterIdAndStatus(
+                requester.getId(), ApprovalRequest.Status.PENDING)) {
+            if (!stale.getExpiresAt().isAfter(now)) {
+                stale.setStatus(ApprovalRequest.Status.EXPIRED);
+                approvalRepo.save(stale);
+            }
+        }
+        if (approvalRepo.countByRequesterIdAndStatusAndExpiresAtAfter(
+                requester.getId(), ApprovalRequest.Status.PENDING, now) >= approvalMaxPending) {
             throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,
                     "Too many pending approval requests. Wait for a response first.");
         }
-        Instant now = Instant.now();
+        if (approvalRepo.countByRequesterIdAndCreatedAtAfter(requester.getId(),
+                now.minus(Math.max(1, approvalRequestWindowMinutes), ChronoUnit.MINUTES))
+                >= approvalMaxRequestsPerWindow) {
+            throw new ApiException(HttpStatus.TOO_MANY_REQUESTS,
+                    "Too many approval requests. Please wait before trying again.");
+        }
+        String boundedTargetId = bound(targetResourceId, 128);
+        String boundedTargetType = bound(targetResourceType, 40);
         for (ApprovalRequest old : approvalRepo.findByRequesterIdAndFeatureKeyAndStatusInOrderByCreatedAtDesc(
                 requester.getId(), key, List.of(ApprovalRequest.Status.PENDING))) {
-            if (old.getExpiresAt().isAfter(now)) {
+            boolean sameAction = old.getActionType() == action
+                    && Objects.equals(old.getTargetResourceId(), boundedTargetId)
+                    && Objects.equals(old.getTargetResourceType(), boundedTargetType);
+            if (sameAction) {
+                // Reuse the existing pending request instead of emailing a duplicate.
                 Map<String, Object> res = new LinkedHashMap<>();
                 res.put("pending", true);
+                res.put("duplicate", true);
                 res.put("status", "pending");
                 res.put("expiresAt", old.getExpiresAt().toString());
                 res.put("message", "An approval request is already pending for this action.");
                 return res;
             }
+            // A pending request for a different action on the same feature key is
+            // superseded: only one live request per key, and approvals stay
+            // action- and resource-specific.
             old.setStatus(ApprovalRequest.Status.EXPIRED);
+            old.setFailureReason("superseded-by-new-request");
             approvalRepo.save(old);
         }
 
@@ -3039,8 +3712,8 @@ public class MindfortService {
         req.setFeatureLabel(label);
         req.setFeatureKey(key);
         req.setActionType(action);
-        req.setTargetResourceId(bound(targetResourceId, 128));
-        req.setTargetResourceType(bound(targetResourceType, 40));
+        req.setTargetResourceId(boundedTargetId);
+        req.setTargetResourceType(boundedTargetType);
         req.setTokenHash(hashResetToken(token));
         req.setExpiresAt(now.plus(Math.max(1, approvalExpiryHours), ChronoUnit.HOURS));
         approvalRepo.save(req);
@@ -3073,6 +3746,8 @@ public class MindfortService {
             case PARTNER_REMOVE -> new String[]{"Approve Removal", "Reject Removal"};
             case BLOCKLIST_DELETE -> new String[]{"Approve Deletion", "Reject Deletion"};
             case FEATURE_DISABLE -> new String[]{"Grant Access", "Reject Request"};
+            case LOGOUT -> new String[]{"Approve Logout", "Keep Me Logged In"};
+            case MODE_SWITCH -> new String[]{"Approve Mode Change", "Reject Mode Change"};
         };
     }
 
@@ -3174,9 +3849,31 @@ public class MindfortService {
             res.put("featureLabel", req.getFeatureLabel());
             return res;
         }
-        // Approve: run the exact stored action once. Any failure is recorded, never hidden.
+        // Approve: record the decision, then either run the exact stored action once or,
+        // when a post-approval waiting period is configured, defer execution to a
+        // server-side executeAfter timestamp. The requester's next API call completes it.
         req.setStatus(ApprovalRequest.Status.APPROVED);
         approvalRepo.save(req);
+        int postApprovalWaitMinutes = effectiveFriendWaitMinutes(getOrCreatePrefs(requester));
+        if (postApprovalWaitMinutes > 0) {
+            Instant executeAfter = Instant.now().plus(postApprovalWaitMinutes, ChronoUnit.MINUTES);
+            req.setExecuteAfter(executeAfter);
+            // Keep the row usable until the deferred execution has had time to run.
+            if (req.getExpiresAt().isBefore(executeAfter.plus(1, ChronoUnit.HOURS))) {
+                req.setExpiresAt(executeAfter.plus(1, ChronoUnit.HOURS));
+            }
+            approvalRepo.save(req);
+            log.info("[MindFort Approval] id={} action={} approved; execution deferred until {}",
+                    req.getId(), req.getActionType(), executeAfter);
+            Map<String, Object> res = new LinkedHashMap<>();
+            res.put("decision", "approved");
+            res.put("executed", false);
+            res.put("deferred", true);
+            res.put("executeAfter", executeAfter.toString());
+            res.put("status", "approved");
+            res.put("featureLabel", req.getFeatureLabel());
+            return res;
+        }
         boolean executed;
         try {
             executeApprovedAction(req, requester);
@@ -3256,7 +3953,98 @@ public class MindfortService {
                 String key = req.getFeatureKey() == null ? "" : req.getFeatureKey();
                 myselfGrants.put(requester.getId() + ":" + key, System.currentTimeMillis() + 60_000L);
             }
+            case LOGOUT -> {
+                // The stored target is the SHA-256 of the session token (never the raw
+                // token). Delete exactly that session; other devices stay signed in.
+                String sessionHash = req.getTargetResourceId();
+                if (sessionHash == null || sessionHash.isBlank()) {
+                    throw new IllegalStateException("missing-session-target");
+                }
+                boolean removed = false;
+                for (UserSession sess : sessionRepo.findByUserId(requester.getId())) {
+                    if (sessionHash.equals(sha256Hex(sess.getToken()))) {
+                        sessionRepo.delete(sess);
+                        removed = true;
+                        break;
+                    }
+                }
+                if (!removed) {
+                    // The session already ended (expiry or another logout): the approved
+                    // outcome is still satisfied, so record success rather than a failure.
+                    log.info("[MindFort Approval] id={} logout: session already gone", req.getId());
+                }
+            }
+            case MODE_SWITCH -> {
+                // Applies only the partner-approved target mode; anything else is rejected
+                // so an approval can never be replayed for a different mode.
+                String target = req.getTargetResourceId();
+                if (target == null || !VALID_PARTNER_MODES.contains(target)) {
+                    throw new IllegalStateException("invalid-mode-target");
+                }
+                UserPreferences prefs = getOrCreatePrefs(requester);
+                prefs.setPartnerMode(target);
+                if (target.isEmpty()) {
+                    prefs.setPartnerEmail("");
+                    prefs.setPendingFriendJson(null);
+                }
+                prefs.setRuleVersion(Math.max(1L, prefs.getRuleVersion()) + 1L);
+                prefsRepo.save(prefs);
+            }
         }
+    }
+
+    /**
+     * Executes every APPROVED request whose server-side waiting period has elapsed.
+     * Called at the start of user-facing operations so deferred approvals complete
+     * exactly once, with the stored action and target, regardless of refreshes,
+     * restarts, or client clocks.
+     */
+    private void completeReadyApprovedActions(AppUser user) {
+        Instant now = Instant.now();
+        for (ApprovalRequest req : approvalRepo.findByRequesterIdAndStatusOrderByCreatedAtDesc(
+                user.getId(), ApprovalRequest.Status.APPROVED)) {
+            if (req.getExecuteAfter() != null && req.getExecuteAfter().isAfter(now)) continue;
+            try {
+                executeApprovedAction(req, user);
+                req.setStatus(ApprovalRequest.Status.EXECUTED);
+                req.setExecutedAt(now);
+                req.setFailureReason(null);
+            } catch (RuntimeException ex) {
+                req.setStatus(ApprovalRequest.Status.FAILED);
+                req.setFailureReason(bound(ex.getClass().getSimpleName() + ": " + ex.getMessage(), 200));
+                log.warn("[MindFort Approval] id={} action={} deferred execution failed: {}",
+                        req.getId(), req.getActionType(), ex.getClass().getSimpleName());
+            }
+            approvalRepo.save(req);
+        }
+    }
+
+    /**
+     * True when an ACCEPTED partner link already exists between {@code user} and
+     * {@code partnerEmail} (FriendInvitation or EmailInvitation, either direction).
+     * Used to gate Myself -> Friend so the mode can only be entered with a partner
+     * who has actually accepted.
+     */
+    private boolean hasAcceptedPartnership(AppUser user, String partnerEmail) {
+        String email = normalizeEmail(partnerEmail);
+        if (email.isEmpty()) return false;
+        for (FriendInvitation inv : friendRepo.findByStatus(FriendInvitation.Status.ACCEPTED)) {
+            boolean pair = (inv.getInviter().getId().equals(user.getId())
+                    && inv.getInvitee().getEmail().equalsIgnoreCase(email))
+                    || (inv.getInvitee().getId().equals(user.getId())
+                    && inv.getInviter().getEmail().equalsIgnoreCase(email));
+            if (pair) return true;
+        }
+        for (EmailInvitation inv : emailInviteRepo.findByInviterIdOrderByCreatedAtDesc(user.getId())) {
+            if (inv.getStatus() == EmailInvitation.Status.ACCEPTED
+                    && inv.getInviteeEmail().equalsIgnoreCase(email)) return true;
+        }
+        for (EmailInvitation inv : emailInviteRepo
+                .findByInviteeEmailIgnoreCaseOrderByCreatedAtDesc(user.getEmail())) {
+            if (inv.getStatus() == EmailInvitation.Status.ACCEPTED
+                    && inv.getInviter().getEmail().equalsIgnoreCase(email)) return true;
+        }
+        return false;
     }
 
     /**
@@ -3276,6 +4064,8 @@ public class MindfortService {
         for (ApprovalRequest r : rows) {
             if (!r.getExpiresAt().isAfter(now)) continue;
             if (r.getStatus() == ApprovalRequest.Status.APPROVED) {
+                // A post-approval waiting period is authoritative: do not execute early.
+                if (r.getExecuteAfter() != null && r.getExecuteAfter().isAfter(now)) continue;
                 r.setStatus(ApprovalRequest.Status.EXECUTED);
                 r.setExecutedAt(now);
                 try {
