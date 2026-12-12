@@ -671,6 +671,27 @@ class MindfortApplicationTests {
 	}
 
 	@Test
+	void pastExpiryInvitationsAreReportedAsExpiredRatherThanHiddenOrMislabelled() {
+		AppUser sender = createVerifiedUser("email-expired-sender");
+		doAnswer(invocation -> true)
+				.when(emailService).sendFriendInviteEmail(anyString(), anyString(), anyString());
+		String invitee = "email-expired-" + System.nanoTime() + "@gmail.com";
+		service.inviteFriend(sender, invitee);
+		EmailInvitation invite = emailInvitationRepository
+				.findByInviterIdOrderByCreatedAtDesc(sender.getId()).get(0);
+		invite.setTokenExpiresAt(Instant.now().minus(1, ChronoUnit.MINUTES));
+		emailInvitationRepository.save(invite);
+
+		List<?> sent = (List<?>) service.listEmailInvites(sender).get("sent");
+		assertEquals(1, sent.size(), "an expired invitation stays visible so the UI can show its real state");
+		assertEquals("expired", ((Map<?, ?>) sent.get(0)).get("status"));
+		// The stored row is still SENT; only the reported state changes.
+		assertEquals(EmailInvitation.Status.SENT,
+				emailInvitationRepository.findById(invite.getId()).orElseThrow().getStatus());
+		service.deleteAccount(sender);
+	}
+
+	@Test
 	void accountabilityEmailActionsWorkThroughAnonymousConfirmationEndpoints() throws Exception {
 		AppUser sender = createVerifiedUser("email-endpoint-sender");
 		String bearer = (String) service.login(sender.getEmail(), "SecurePass123!").get("token");

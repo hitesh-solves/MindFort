@@ -78,6 +78,11 @@ ul{list-style:none}
 .partner-state-pending{color:var(--coral-d);background:var(--coral-soft);border:1px solid var(--coral-line)}
 .partner-state-accepted{color:#18794e;background:#e7f5ed;border:1px solid #bfe6c8}
 .partner-state-rejected{color:#626b76;background:#eef0f3;border:1px solid #e0e3e8}
+.partner-state-expired{color:#8a6116;background:#fdf4e3;border:1px solid #f0dcaa}
+.partner-state-failed{color:#a3341f;background:#fdecea;border:1px solid #f5c3ba}
+/* The invitation row keeps Accept/Reject aligned to the right edge (the shared
+   .sched-actions rule relies on justify-self, which is inert inside a flex row). */
+.partner-status-row .sched-actions{margin-left:auto}
 .partner-remove{flex:none;margin-left:auto}
 
 /* sections: single vertical stack across all screen sizes */

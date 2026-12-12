@@ -2279,8 +2279,6 @@ public class MindfortService {
         List<Map<String, Object>> sent = new ArrayList<>();
         for (EmailInvitation inv : emailInviteRepo.findByInviterIdOrderByCreatedAtDesc(user.getId())) {
             if (inv.getStatus() == EmailInvitation.Status.REVOKED) continue;
-            if (EmailInvitation.isOpen(inv.getStatus())
-                    && (inv.getTokenExpiresAt() == null || !inv.getTokenExpiresAt().isAfter(Instant.now()))) continue;
             // hide invites already covered by an active friend relationship so
             // the same email never appears as both Connected and Pending
             Optional<AppUser> other = userRepo.findByEmail(inv.getInviteeEmail());
@@ -2296,7 +2294,7 @@ public class MindfortService {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("id", inv.getId());
             m.put("email", inv.getInviteeEmail());
-            m.put("status", inv.getStatus().name().toLowerCase());
+            m.put("status", effectiveInviteStatus(inv));
             m.put("createdAt", inv.getCreatedAt().toString());
             sent.add(m);
         }
@@ -2304,8 +2302,6 @@ public class MindfortService {
         for (EmailInvitation inv : emailInviteRepo
                 .findByInviteeEmailIgnoreCaseOrderByCreatedAtDesc(user.getEmail())) {
             if (inv.getStatus() == EmailInvitation.Status.REVOKED) continue;
-            if (EmailInvitation.isOpen(inv.getStatus())
-                    && (inv.getTokenExpiresAt() == null || !inv.getTokenExpiresAt().isAfter(Instant.now()))) continue;
             String inviterId = inv.getInviter().getId(), inviteeId = user.getId();
             List<FriendInvitation.Status> activeFriends = List.of(
                     FriendInvitation.Status.PENDING, FriendInvitation.Status.ACCEPTED);
@@ -2316,7 +2312,7 @@ public class MindfortService {
             Map<String, Object> m = new LinkedHashMap<>();
             m.put("id", inv.getId());
             m.put("fromEmail", inv.getInviter().getEmail());
-            m.put("status", inv.getStatus().name().toLowerCase());
+            m.put("status", effectiveInviteStatus(inv));
             m.put("createdAt", inv.getCreatedAt().toString());
             received.add(m);
         }
@@ -2324,6 +2320,17 @@ public class MindfortService {
         res.put("sent", sent);
         res.put("received", received);
         return res;
+    }
+
+    /**
+     * Reports the state a user actually sees. A still-open invitation whose token has
+     * passed its expiry is surfaced as "expired" (instead of being hidden), so the UI can
+     * show a real state rather than silently dropping the row or mislabelling it.
+     */
+    private static String effectiveInviteStatus(EmailInvitation inv) {
+        boolean open = EmailInvitation.isOpen(inv.getStatus());
+        boolean pastExpiry = inv.getTokenExpiresAt() == null || !inv.getTokenExpiresAt().isAfter(Instant.now());
+        return open && pastExpiry ? "expired" : inv.getStatus().name().toLowerCase();
     }
 
     /** Dev-only cleanup: remove the caller's invitations/relationships that

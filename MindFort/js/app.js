@@ -310,6 +310,23 @@
 
   /* ---------- Accountability partner request ---------- */
   let friendsData = null, partnerPollTimer = null, loadingFriends = false;
+  // States in which an invitation still awaits the recipient's decision.
+  const OPEN_INVITE_STATES = new Set(['pending','sent','created']);
+  // Explicit display state model, mirroring the backend EmailInvitation.Status
+  // enum. Every state gets its own badge so an expired or undelivered
+  // invitation is never mislabelled as "Rejected".
+  const STATUS_META = {
+    accepted:{rank:5,label:'Accepted',cls:'partner-state-accepted'},
+    pending:{rank:4,label:'Pending',cls:'partner-state-pending'},
+    sent:{rank:4,label:'Pending',cls:'partner-state-pending'},
+    created:{rank:4,label:'Pending',cls:'partner-state-pending'},
+    expired:{rank:3,label:'Expired',cls:'partner-state-expired'},
+    failed:{rank:2,label:'Not delivered',cls:'partner-state-failed'},
+    rejected:{rank:1,label:'Rejected',cls:'partner-state-rejected'},
+    revoked:{rank:0,label:'Removed',cls:'partner-state-rejected'}
+  };
+  const stateMeta = status => STATUS_META[String(status||'').toLowerCase()]
+    || {rank:0,label:'Unknown',cls:'partner-state-rejected'};
   async function loadFriends(){
     const box = $('friendsBox'); if(!box || loadingFriends) return;
     if(!isApiAuthed()){ friendsData = null; renderFriends(); return; }
@@ -359,7 +376,9 @@
     (ei.received || []).forEach(x => {
       const st = String(x.status || 'pending').toLowerCase();
       const email = String(x.fromEmail || '').trim();
-      if(st === 'pending' && email && !seenRec.has('email:' + x.id)){
+      // The backend reports an unanswered invitation as "sent" (legacy rows use
+      // "pending"); both are still awaiting a decision and must be actionable.
+      if(OPEN_INVITE_STATES.has(st) && email && !seenRec.has('email:' + x.id)){
         seenRec.add('email:' + x.id);
         pendingReceived.push({ id: x.id, fromEmail: email, kind: 'email' });
       }
@@ -408,12 +427,11 @@
     (data.sent||[]).forEach(x=>add(x.toEmail,'pending'));
     const preferred=String(state.partnerEmail||'').trim();
     const match=preferred ? statuses.filter(x=>x.email.toLowerCase()===preferred.toLowerCase()) : statuses;
-    const rank={accepted:3,pending:2,rejected:1};
-    const current=match.sort((a,b)=>(rank[b.status]||0)-(rank[a.status]||0))[0]||null;
+    const current=match.sort((a,b)=>stateMeta(b.status).rank-stateMeta(a.status).rank)[0]||null;
+    const currentActive = !!current && (current.status==='accepted' || OPEN_INVITE_STATES.has(current.status));
     const btnPartner = $('btnPartner');
     if(btnPartner){
-      const hasActiveOrPending = current && (current.status === 'accepted' || current.status === 'pending');
-      btnPartner.hidden = hasActiveOrPending || !(draftPartnerMode || state.partnerMode);
+      btnPartner.hidden = currentActive || !(draftPartnerMode || state.partnerMode);
     }
     if(current){
       const row=document.createElement('div'); row.className='partner-status-row';
@@ -421,15 +439,16 @@
       // together, with the action button aligned to the right edge.
       const main=document.createElement('span'); main.className='partner-status-main';
       const email=document.createElement('span'); email.className='partner-status-email'; email.textContent=current.email;
+      const meta=stateMeta(current.status);
       const pill=document.createElement('span');
-      pill.className='partner-state '+(current.status==='accepted'?'partner-state-accepted':current.status==='pending'?'partner-state-pending':'partner-state-rejected');
-      pill.textContent=current.status==='accepted'?'Accepted':current.status==='pending'?'Pending':'Rejected';
+      pill.className='partner-state '+meta.cls;
+      pill.textContent=meta.label;
       main.append(email,pill);
       row.append(main); box.append(row);
-      if(current.status==='accepted' || current.status==='pending'){
+      if(currentActive){
         const remove=document.createElement('button'); remove.type='button';
         remove.className='pill pill-outline partner-remove';
-        remove.textContent=current.status==='pending'?'Cancel request':'Remove partner';
+        remove.textContent=current.status==='accepted'?'Remove partner':'Cancel request';
         remove.onclick=async()=>{
           if(current.status==='accepted' && state.uninstallProtection?.active){
             if(!(await gate('Remove Accountability Partner','partner'))) return;
@@ -445,7 +464,7 @@
         row.append(remove);
       }
     }
-    if(!current||current.status==='rejected'){
+    if(!currentActive){
       const form=document.createElement('form'); form.className='partner-request-form';
       const label=document.createElement('label'); label.className='field'; label.append(document.createTextNode("Enter your friend's Gmail address"));
       const input=document.createElement('input'); input.type='email'; input.name='partnerEmail'; input.autocomplete='off'; input.required=true;
@@ -471,7 +490,7 @@
         }finally{ button.disabled=false; button.textContent='Send Request'; }
       };
     }
-    if(current&&current.status==='pending'){
+    if(current && OPEN_INVITE_STATES.has(current.status)){
       if(!partnerPollTimer) partnerPollTimer=setInterval(loadFriends,7000);
     }else if(partnerPollTimer){ clearInterval(partnerPollTimer); partnerPollTimer=null; }
   }
