@@ -281,7 +281,9 @@ function planDnrRules(payload, now, quotaOverrides) {
   if (mediaEnabled) {
     for (const filter of MEDIA_SEARCH_FILTERS) {
       const {label, ...condition} = filter;
-      add({priority: 850, action: {type: 'block'},
+      // Redirect to the MindFort blocked page (not a bare network error) so both
+      // image and video search surfaces show the same consistent blocked screen.
+      add({priority: 850, action: {type: 'redirect', redirect: {extensionPath: '/blocked.html'}},
         condition: {...condition, resourceTypes: ['main_frame','sub_frame']}}, 'media-search:' + label);
     }
   }

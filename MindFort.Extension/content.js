@@ -163,15 +163,21 @@ function showMediaNotice(kind) {
   note.textContent=`MindFort blocked ${kind} search. All/Web search remains available.`;
 }
 
+function mediaBlockedPageUrl() {
+  try { return chrome.runtime.getURL('blocked.html'); } catch (_) { return ''; }
+}
+
 function enforceMediaSearch(payload) {
   const enabled=payload?.toggles?.media===true;
   updateMediaTabs(enabled);
   if(!enabled) return false;
   const kind=mediaSearchKind(location.href);
   if(!kind) return false;
-  showMediaNotice(kind);
-  const target=allSearchUrl(location.href);
-  if(target!==location.href) location.replace(target);
+  // Images and Videos both show the MindFort blocked page. DNR is the primary
+  // guard; this content-script check covers SPA navigations DNR can miss.
+  const page=mediaBlockedPageUrl();
+  if(page) location.replace(page);
+  else showMediaNotice(kind);
   return true;
 }
 
@@ -217,8 +223,9 @@ if (typeof location !== 'undefined' && typeof document !== 'undefined'
     const payload=await loadRules();
     if(payload?.toggles?.media!==true) return;
     event.preventDefault(); event.stopImmediatePropagation();
+    const page=mediaBlockedPageUrl();
+    if(page){ location.assign(page); return; }
     showMediaNotice(kind||label.toLowerCase());
-    if(target && mediaSearchKind(target)) location.assign(allSearchUrl(target));
   },true);
   window.addEventListener('popstate',()=>{loadRules().then(p=>enforceMediaSearch(p));});
   new MutationObserver(() => {
