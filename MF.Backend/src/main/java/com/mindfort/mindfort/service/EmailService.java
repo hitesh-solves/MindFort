@@ -119,36 +119,65 @@ public class EmailService {
     }
 
     private boolean sendMime(String purpose, String toEmail, String subject, String text, String html) {
+        String correlationId = correlationId();
         String recipient = toEmail == null ? "" : toEmail.trim();
         if (recipient.isEmpty()) {
-            log.warn("[MindFort Mail] {} was not sent because recipient email is blank.", purpose);
+            log.warn("[MindFort Mail] id={} purpose=\"{}\" status=SKIPPED reason=blank-recipient", correlationId, purpose);
             return false;
         }
         if (!isSmtpConfigured() || mailSender == null) {
             smtpDiagnosticService.recordDelivery(SmtpStatus.NOT_CONFIGURED);
-            log.info("[MindFort Mail] {} was not sent because SMTP is not configured.", purpose);
+            log.warn("[MindFort Mail] id={} purpose=\"{}\" recipient={} status=FAILED category=NOT_CONFIGURED",
+                    correlationId, purpose, maskEmail(recipient));
             return false;
         }
+        String transport = smtpConfiguration.getHost() + ":" + smtpConfiguration.getPort();
         try {
             MimeMessage message = buildMessage(recipient, subject, text, html);
             mailSender.send(message);
             smtpDiagnosticService.recordDelivery(SmtpStatus.READY);
-            // Record the delivery target (masked) so an operator can confirm the OTP went to
-            // the address the user actually entered, without logging a full address.
-            log.info("[MindFort Mail] {} delivered to {} via {}", purpose, maskEmail(recipient),
-                    smtpConfiguration.getHost());
+            // SMTP acceptance is NOT proof of inbox delivery: the relay returning 250 only
+            // means it took responsibility for the message. Log both the masked target and
+            // this distinction so a per-recipient delivery difference can be investigated.
+            log.info("[MindFort Mail] id={} purpose=\"{}\" recipient={} status=SMTP_ACCEPTED transport={} "
+                            + "note=\"relay accepted the message; inbox delivery is not confirmed by SMTP\"",
+                    correlationId, purpose, maskEmail(recipient), transport);
             return true;
         } catch (Exception ex) {
             SmtpStatus status = SmtpFailureClassifier.classify(ex);
             smtpDiagnosticService.recordDelivery(status, ex);
-            // Log the exception CLASS CHAIN only (never messages — they can
-            // contain credentials/server responses). This reveals the real
-            // failure stage without exposing secrets.
-            log.warn("[MindFort Mail] {} delivery to {} via {} failed: {} | phase={} | chain={}", purpose,
-                    maskEmail(recipient), smtpConfiguration.getHost(), status,
-                    SmtpFailureClassifier.phase(ex), SmtpFailureClassifier.safeClassChain(ex));
+            // Log only non-sensitive protocol facts: reply code, masked rejected recipients,
+            // failure phase and the exception CLASS CHAIN (never raw messages — they can carry
+            // credentials or server responses).
+            log.warn("[MindFort Mail] id={} purpose=\"{}\" recipient={} status=FAILED category={} replyCode={} "
+                            + "rejectedRecipients={} transport={} phase={} chain={}",
+                    correlationId, purpose, maskEmail(recipient), status,
+                    SmtpFailureClassifier.replyCode(ex),
+                    SmtpFailureClassifier.invalidRecipientSummary(ex, EmailService::maskEmail),
+                    transport, SmtpFailureClassifier.phase(ex), SmtpFailureClassifier.safeClassChain(ex));
             return false;
         }
+    }
+
+    /**
+     * Correlation id tying every log line of one delivery attempt together. Prefers the
+     * caller's {@code X-Request-ID} header when the send runs inside an HTTP request, so a
+     * delivery can be matched to the request that triggered it; otherwise a short random id.
+     */
+    private static String correlationId() {
+        try {
+            org.springframework.web.context.request.RequestAttributes attributes =
+                    org.springframework.web.context.request.RequestContextHolder.getRequestAttributes();
+            if (attributes instanceof org.springframework.web.context.request.ServletRequestAttributes servletAttributes) {
+                String header = servletAttributes.getRequest().getHeader("X-Request-ID");
+                if (header != null && !header.isBlank() && header.length() <= 64) {
+                    return header.trim();
+                }
+            }
+        } catch (RuntimeException ignored) {
+            // No request context (e.g. scheduled/manual send): fall back to a random id.
+        }
+        return java.util.UUID.randomUUID().toString().substring(0, 8);
     }
 
     private MimeMessage buildMessage(String toEmail, String subject, String text, String html)

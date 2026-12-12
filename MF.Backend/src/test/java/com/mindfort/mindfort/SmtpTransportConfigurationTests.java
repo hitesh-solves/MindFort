@@ -3,8 +3,11 @@ package com.mindfort.mindfort;
 import com.mindfort.mindfort.service.SmtpConfiguration;
 import com.mindfort.mindfort.service.SmtpFailureClassifier;
 import com.mindfort.mindfort.service.SmtpStatus;
+import jakarta.mail.Address;
 import jakarta.mail.AuthenticationFailedException;
 import jakarta.mail.MessagingException;
+import jakarta.mail.SendFailedException;
+import jakarta.mail.internet.InternetAddress;
 import org.junit.jupiter.api.Test;
 import org.springframework.mail.MailSendException;
 import org.springframework.mail.javamail.JavaMailSenderImpl;
@@ -44,6 +47,26 @@ class SmtpTransportConfigurationTests {
         assertEquals(SmtpStatus.AUTH_FAILED, SmtpFailureClassifier.classify(outer));
         assertEquals("SMTP_AUTHENTICATION", SmtpFailureClassifier.phase(outer));
         assertFalse(SmtpFailureClassifier.safeClassChain(outer).contains("535 authentication failed"));
+    }
+
+    @Test
+    void replyCodeReadsProtocolStatusAndFallsBackToNone() {
+        assertEquals("550", SmtpFailureClassifier.replyCode(
+                new MessagingException("550 5.1.1 recipient address rejected")));
+        assertEquals("none", SmtpFailureClassifier.replyCode(new MessagingException("boom")));
+        assertEquals("none", SmtpFailureClassifier.replyCode(null));
+    }
+
+    @Test
+    void invalidRecipientSummaryMasksRejectedRecipients() throws Exception {
+        Address rejected = new InternetAddress("excuseme1190@gmail.com");
+        SendFailedException failure = new SendFailedException(
+                "550 5.1.1 rejected", null, new Address[0], new Address[0], new Address[]{rejected});
+        String summary = SmtpFailureClassifier.invalidRecipientSummary(failure, value -> "MASK");
+        assertEquals("MASK", summary);
+        assertFalse(summary.contains("excuseme1190"));
+        assertEquals("none", SmtpFailureClassifier.invalidRecipientSummary(
+                new MessagingException("no recipients"), value -> "MASK"));
     }
 
     private static SmtpConfiguration configured(JavaMailSenderImpl sender, int port) {
