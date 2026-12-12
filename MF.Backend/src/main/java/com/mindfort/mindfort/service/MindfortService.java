@@ -215,6 +215,9 @@ public class MindfortService {
             return new SignupTxResult(user, otp, token);
         });
 
+        // Report the SMTP configuration state exactly like forgotPassword() does, so the
+        // client never tells the user to read a verification code that was never sent.
+        boolean smtpConfigured = emailService.isSmtpConfigured();
         boolean mailed = emailService.sendOtpEmail(email, txResult.otp());
         if (!mailed) {
             clearOtpCooldown(email, null);
@@ -225,12 +228,17 @@ public class MindfortService {
         res.put("user", sanitizeUser(txResult.user()));
         res.put("verificationRequired", !txResult.user().isEmailVerified());
         res.put("otpSent", mailed);
+        res.put("deliveryConfigured", smtpConfigured);
         res.put("otpPolicy", otpPolicy());
         res.put("cooldownUntil", mailed ? otpCooldownUntil(Instant.now()) : 0L);
         if (!mailed) {
             res.put("emailFailure", emailService.lastDeliveryStatus().name());
             res.put("emailFailureClass", emailService.lastDeliveryErrorClass());
-            res.put("message", "Account created, but the verification email could not be sent. Check your email settings and try again.");
+            res.put("message", smtpConfigured
+                    ? "Account created, but the verification email to " + email
+                      + " could not be sent (the mail server rejected it). Use Resend OTP to try again."
+                    : "Account created, but email delivery is not configured, so the verification code "
+                      + "could not be sent to " + email + ". Ask the administrator to configure SMTP.");
         }
         return res;
     }
@@ -271,12 +279,14 @@ public class MindfortService {
         String email = normalizeEmail(user.getEmail());
         Instant previousLastSentAt = findOtpByEmail(email).map(EmailOtp::getLastSentAt).orElse(null);
         String otp = new TransactionTemplate(transactionManager).execute(status -> issueOtp(email, true));
+        boolean smtpConfigured = emailService.isSmtpConfigured();
         boolean mailed = emailService.sendOtpEmail(email, otp);
         if (!mailed) {
             clearOtpCooldown(email, previousLastSentAt);
         }
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("sent", mailed);
+        res.put("deliveryConfigured", smtpConfigured);
         res.put("otpPolicy", otpPolicy());
         res.put("cooldownUntil", mailed ? otpCooldownUntil(Instant.now()) : 0L);
         if (!mailed) {
@@ -285,7 +295,10 @@ public class MindfortService {
         }
         res.put("message", mailed
                 ? "Verification code sent to " + email + "."
-                : "Verification email could not be sent. Check your email settings and try again.");
+                : smtpConfigured
+                        ? "The verification email to " + email + " could not be sent. Try again."
+                        : "Email delivery is not configured, so the verification code could not be sent to "
+                          + email + ".");
         return res;
     }
 
@@ -878,6 +891,22 @@ public class MindfortService {
                 .filter(r -> r.getRuleValue().equalsIgnoreCase(value.trim()))
                 .findFirst()
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Item not found in list."));
+
+        // Uninstall Protection must be enforced at the rule level, not only in the UI:
+        // while protection is locked, removing an existing keyword/rule requires a
+        // one-time partner approval (authorizeProtectedDisable), otherwise it is refused.
+        UserPreferences prefs = getOrCreatePrefs(user);
+        refreshExpiredProtection(prefs);
+        if (isProtectionLocked(prefs)) {
+            try {
+                authorizeProtectedDisable(user, prefs, "blocklist");
+            } catch (ApiException ex) {
+                throw new ApiException(HttpStatus.FORBIDDEN,
+                        "Uninstall Protection is ON, so blocked items cannot be removed. "
+                        + "Ask your Accountability Partner to approve this change first.");
+            }
+        }
+
         ruleRepo.delete(target);
         bumpRuleVersion(user);
 

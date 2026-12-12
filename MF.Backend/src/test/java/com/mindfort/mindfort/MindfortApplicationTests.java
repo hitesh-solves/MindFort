@@ -137,6 +137,30 @@ class MindfortApplicationTests {
 	}
 
 	@Test
+	void signupDeliversOtpToTheEnteredAddressForDifferentEmails() {
+		String first = "otp-target-" + System.nanoTime() + "@gmail.com";
+		String second = "otp-target-" + System.nanoTime() + "@outlook.com";
+		List<String> recipients = new java.util.ArrayList<>();
+		doReturn(true).when(emailService).isSmtpConfigured();
+		doAnswer(invocation -> {
+			recipients.add(invocation.getArgument(0));
+			return true;
+		}).when(emailService).sendOtpEmail(anyString(), anyString());
+
+		Map<String, Object> a = service.signup(first, "SecurePass123!");
+		Map<String, Object> b = service.signup(second, "SecurePass123!");
+
+		assertEquals(List.of(first, second), recipients);
+		assertEquals(true, a.get("otpSent"));
+		assertEquals(true, b.get("otpSent"));
+		assertEquals(true, a.get("deliveryConfigured"));
+		assertEquals(true, b.get("deliveryConfigured"));
+
+		userRepository.findByEmail(first).ifPresent(service::deleteAccount);
+		userRepository.findByEmail(second).ifPresent(service::deleteAccount);
+	}
+
+	@Test
 	@SuppressWarnings("unchecked")
 	void fullUserLifecycleAndBlockingRulesPersistInH2() {
 		String email = "test-" + System.nanoTime() + "@example.com";

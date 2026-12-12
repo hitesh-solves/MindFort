@@ -417,11 +417,15 @@
     }
     if(current){
       const row=document.createElement('div'); row.className='partner-status-row';
+      // Keep the address and its status badge in one group so they always stay
+      // together, with the action button aligned to the right edge.
+      const main=document.createElement('span'); main.className='partner-status-main';
       const email=document.createElement('span'); email.className='partner-status-email'; email.textContent=current.email;
       const pill=document.createElement('span');
       pill.className='partner-state '+(current.status==='accepted'?'partner-state-accepted':current.status==='pending'?'partner-state-pending':'partner-state-rejected');
       pill.textContent=current.status==='accepted'?'Accepted':current.status==='pending'?'Pending':'Rejected';
-      row.append(email,pill); box.append(row);
+      main.append(email,pill);
+      row.append(main); box.append(row);
       if(current.status==='accepted' || current.status==='pending'){
         const remove=document.createElement('button'); remove.type='button';
         remove.className='pill pill-outline partner-remove';
@@ -905,6 +909,13 @@
   async function removeItem(idx){
     const val = currentItems()[idx];
     if(val === undefined) return;
+    // Uninstall Protection: while it is ON, removing an existing keyword/rule must be
+    // authorized (partner approval). The backend enforces this too — this gate only
+    // improves the explanation shown to the user.
+    if(state.uninstallProtection && state.uninstallProtection.active){
+      const ok = await gate('Removing blocked items', 'blocklist');
+      if(!ok) return;
+    }
     if(isApiAuthed()){
       try{
         const q = `?listType=${encodeURIComponent(mainTab)}&itemType=${encodeURIComponent(subTab)}&value=${encodeURIComponent(val)}`;
@@ -984,10 +995,12 @@
     $('acctOut').hidden = true; $('acctIn').hidden = true;
     $('otpPanel').hidden = false;
     const email = (data && data.email) || (MFAuth.current() ? MFAuth.current().email : $('authEmail').value.trim());
+    // Never tell the user to read a code that was not actually delivered.
+    const notSent = !!data && (data.otpSent === false || data.sent === false);
     $('otpTitle').textContent = 'Verify email';
-    $('otpNotice').textContent = email
-      ? 'Enter the 6-digit code sent to ' + email + '.'
-      : 'Enter the 6-digit code from your email.';
+    $('otpNotice').textContent = notSent
+      ? (email ? 'No verification code was sent to ' + email + ' yet. Use Resend OTP below.' : 'No verification code was sent yet. Use Resend OTP below.')
+      : (email ? 'Enter the 6-digit code sent to ' + email + '.' : 'Enter the 6-digit code from your email.');
     $('otpBack').textContent = origin === 'signup' ? 'Back to sign up' : 'Back to account';
     setMsg('otpErr'); setMsg('otpOk', message || '');
     $('otpCode').value = '';

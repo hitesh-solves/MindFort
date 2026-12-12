@@ -133,6 +133,10 @@ public class EmailService {
             MimeMessage message = buildMessage(recipient, subject, text, html);
             mailSender.send(message);
             smtpDiagnosticService.recordDelivery(SmtpStatus.READY);
+            // Record the delivery target (masked) so an operator can confirm the OTP went to
+            // the address the user actually entered, without logging a full address.
+            log.info("[MindFort Mail] {} delivered to {} via {}", purpose, maskEmail(recipient),
+                    smtpConfiguration.getHost());
             return true;
         } catch (Exception ex) {
             SmtpStatus status = SmtpFailureClassifier.classify(ex);
@@ -140,7 +144,8 @@ public class EmailService {
             // Log the exception CLASS CHAIN only (never messages — they can
             // contain credentials/server responses). This reveals the real
             // failure stage without exposing secrets.
-            log.warn("[MindFort Mail] {} delivery failed: {} | phase={} | chain={}", purpose, status,
+            log.warn("[MindFort Mail] {} delivery to {} via {} failed: {} | phase={} | chain={}", purpose,
+                    maskEmail(recipient), smtpConfiguration.getHost(), status,
                     SmtpFailureClassifier.phase(ex), SmtpFailureClassifier.safeClassChain(ex));
             return false;
         }
@@ -172,5 +177,20 @@ public class EmailService {
     private static String htmlEscape(String value) {
         return value == null ? "" : value.replace("&", "&amp;").replace("<", "&lt;")
                 .replace(">", "&gt;").replace("\"", "&quot;").replace("'", "&#39;");
+    }
+
+    /** Partial address for logs: keeps a short local-part prefix and the domain only. */
+    static String maskEmail(String email) {
+        if (email == null || email.isBlank()) {
+            return "(blank)";
+        }
+        int at = email.indexOf('@');
+        if (at <= 0) {
+            return "***";
+        }
+        String local = email.substring(0, at);
+        String domain = email.substring(at);
+        String head = local.length() <= 2 ? local.substring(0, 1) : local.substring(0, 2);
+        return head + "***" + domain;
     }
 }
