@@ -408,15 +408,27 @@ class MindfortApplicationTests {
 	}
 
 	@Test
-	void corsConfigurationUsesConfiguredOrigins() {
-		MockHttpServletRequest request = new MockHttpServletRequest();
-		request.setRequestURI("/api/health");
-		request.setServletPath("/api/health");
-		CorsConfiguration config = corsConfigurationSource.getCorsConfiguration(request);
-		assertNotNull(config);
-		assertTrue(config.getAllowedOriginPatterns().contains("http://localhost:3000"));
-		assertTrue(config.getAllowedOriginPatterns().contains("http://127.0.0.1:3000"));
-		assertFalse(config.getAllowedOriginPatterns().contains("*"));
+	void corsConfigurationUsesConfiguredOriginsForProtectedApisAndPermissiveForPublicLinks() {
+		MockHttpServletRequest protectedRequest = new MockHttpServletRequest();
+		protectedRequest.setRequestURI("/api/config/status");
+		protectedRequest.setServletPath("/api/config/status");
+		CorsConfiguration strict = corsConfigurationSource.getCorsConfiguration(protectedRequest);
+		assertNotNull(strict);
+		assertTrue(strict.getAllowedOriginPatterns().contains("http://localhost:3000"));
+		assertTrue(strict.getAllowedOriginPatterns().contains("http://127.0.0.1:3000"));
+		// A dashboard opened from disk (file://) reports the opaque origin "null".
+		assertTrue(strict.getAllowedOriginPatterns().contains("null"));
+		assertFalse(strict.getAllowedOriginPatterns().contains("*"));
+		assertEquals(Boolean.TRUE, strict.getAllowCredentials());
+
+		// Emailed invitation/approval links must work from any origin and never use cookies.
+		MockHttpServletRequest publicRequest = new MockHttpServletRequest();
+		publicRequest.setRequestURI("/api/accountability/invite/action");
+		publicRequest.setServletPath("/api/accountability/invite/action");
+		CorsConfiguration open = corsConfigurationSource.getCorsConfiguration(publicRequest);
+		assertNotNull(open);
+		assertTrue(open.getAllowedOriginPatterns().contains("*"));
+		assertFalse(Boolean.TRUE.equals(open.getAllowCredentials()));
 	}
 
 	@Test
@@ -626,13 +638,14 @@ class MindfortApplicationTests {
 		service.inviteFriend(sender, acceptEmail);
 		EmailInvitation pending = emailInvitationRepository
 				.findByInviterIdOrderByCreatedAtDesc(sender.getId()).get(0);
-		assertEquals(EmailInvitation.Status.PENDING, pending.getStatus());
+		// A successfully emailed invitation is SENT (SENT/PENDING both count as open).
+		assertEquals(EmailInvitation.Status.SENT, pending.getStatus());
 		assertEquals(1, ((List<?>) service.listEmailInvites(sender).get("sent")).size());
 		String acceptToken = actionLink.get().substring(actionLink.get().lastIndexOf('=') + 1);
 
 		// Email scanner GET preview is read-only; the token is not consumed until POST confirmation.
-		assertEquals("pending", service.emailInviteInfo(acceptToken).get("status"));
-		assertEquals(EmailInvitation.Status.PENDING,
+		assertEquals("sent", service.emailInviteInfo(acceptToken).get("status"));
+		assertEquals(EmailInvitation.Status.SENT,
 				emailInvitationRepository.findById(pending.getId()).orElseThrow().getStatus());
 		service.respondEmailInvitePublic(acceptToken, true);
 		assertEquals(EmailInvitation.Status.ACCEPTED,
@@ -680,7 +693,7 @@ class MindfortApplicationTests {
 				.andExpect(status().isOk())
 				.andExpect(result -> assertTrue(result.getResponse().getContentAsString()
 						.contains("Opening the email link alone does not change")));
-		assertEquals(EmailInvitation.Status.PENDING,
+		assertEquals(EmailInvitation.Status.SENT,
 				emailInvitationRepository.findById(accepted.getId()).orElseThrow().getStatus());
 		mockMvc.perform(post("/api/accountability/invite/action")
 					.contentType(MediaType.APPLICATION_FORM_URLENCODED)
@@ -740,14 +753,72 @@ class MindfortApplicationTests {
 	}
 
 	@Test
-	void failedInvitationDeliveryDoesNotLeavePendingRowOrPartnerCache() {
+	void failedInvitationDeliveryLeavesAFailedRowAndNoPartnerCache() {
 		AppUser sender = createVerifiedUser("email-partner-failed-send");
 		doReturn(false).when(emailService).sendFriendInviteEmail(anyString(), anyString(), anyString());
 		String recipient = "undelivered-" + System.nanoTime() + "@gmail.com";
 		ApiException failure = assertThrows(ApiException.class, () -> service.inviteFriend(sender, recipient));
 		assertEquals(HttpStatus.BAD_GATEWAY, failure.getStatus());
-		assertTrue(emailInvitationRepository.findByInviterIdOrderByCreatedAtDesc(sender.getId()).isEmpty());
+		// The row survives with an explicit FAILED state (never a fake SENT/PENDING),
+		// so the user can see the invite was not delivered.
+		List<EmailInvitation> rows = emailInvitationRepository.findByInviterIdOrderByCreatedAtDesc(sender.getId());
+		assertEquals(1, rows.size());
+		assertEquals(EmailInvitation.Status.FAILED, rows.get(0).getStatus());
 		assertEquals("", service.getSettings(sender).get("partnerEmail"));
 		service.deleteAccount(sender);
+	}
+
+	@Test
+	void protectedBlocklistDeletionNeedsApprovalForThatSpecificRuleOnly() {
+		AppUser user = createVerifiedUser("protection-blocklist");
+
+		// Establish a real, accepted accountability partner through the email-invite flow.
+		AtomicReference<String> inviteLink = new AtomicReference<>();
+		doAnswer(inv -> { inviteLink.set(inv.getArgument(2)); return true; })
+				.when(emailService).sendFriendInviteEmail(anyString(), anyString(), anyString());
+		String partnerEmail = "partner-" + System.nanoTime() + "@gmail.com";
+		service.inviteFriend(user, partnerEmail);
+		service.respondEmailInvitePublic(invitationToken(inviteLink.get()), true);
+		assertEquals(partnerEmail, service.getSettings(user).get("partnerEmail"));
+
+		AtomicReference<String> approvalLink = new AtomicReference<>();
+		doAnswer(inv -> { approvalLink.set(inv.getArgument(3)); return true; })
+				.when(emailService).sendApprovalRequestEmail(anyString(), anyString(), anyString(), anyString());
+
+		service.addBlockRule(user, "block", "sites", "youtube.com", null);
+		service.addBlockRule(user, "block", "sites", "facebook.com", null);
+		service.startUninstallProtection(user, 3);
+
+		// Backend must refuse the delete even when the frontend is bypassed entirely.
+		ApiException refused = assertThrows(ApiException.class,
+				() -> service.removeBlockRule(user, "block", "sites", "youtube.com"));
+		assertEquals(HttpStatus.FORBIDDEN, refused.getStatus());
+		assertEquals("Your Accountability Protection is enabled. You need approval from your "
+				+ "Accountability Partner to remove this rule.", refused.getMessage());
+		// The rule must still be there while approval is pending.
+		assertThrows(ApiException.class, () -> service.removeBlockRule(user, "block", "sites", "youtube.com"));
+
+		// Partner approves THAT rule; consuming the approval authorizes only this rule.
+		service.respondToApproval(invitationToken(approvalLink.get()), true);
+		String ruleKey = (String) service
+				.blocklistApprovalStatus(user, "block", "sites", "youtube.com").get("featureKey");
+		assertTrue(service.consumeApproval(user, ruleKey));
+		service.removeBlockRule(user, "block", "sites", "youtube.com");
+
+		// An approval for the blocked rule must NOT unlock a different rule.
+		ApiException otherRefused = assertThrows(ApiException.class,
+				() -> service.removeBlockRule(user, "block", "sites", "facebook.com"));
+		assertEquals(HttpStatus.FORBIDDEN, otherRefused.getStatus());
+
+		service.deleteAccount(user);
+	}
+
+	@Test
+	void protectedBlocklistDeletionSucceedsWhenProtectionIsOff() {
+		AppUser user = createVerifiedUser("protection-off");
+		service.addBlockRule(user, "block", "sites", "youtube.com", null);
+		Map<String, Object> removed = service.removeBlockRule(user, "block", "sites", "youtube.com");
+		assertEquals("youtube.com", removed.get("removed"));
+		service.deleteAccount(user);
 	}
 }

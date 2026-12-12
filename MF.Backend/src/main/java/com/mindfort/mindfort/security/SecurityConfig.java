@@ -16,7 +16,6 @@ import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.CorsConfigurationSource;
-import org.springframework.web.cors.UrlBasedCorsConfigurationSource;
 
 import java.net.URI;
 import java.util.ArrayList;
@@ -48,8 +47,51 @@ public class SecurityConfig {
         return new BCryptPasswordEncoder(10);
     }
 
+    /**
+     * Public, token-authorized endpoints that are reached from outside the dashboard:
+     * the emailed accountability accept/reject links, signup/login, OTP and password
+     * reset. They never rely on cookies (authentication is a Bearer token the caller
+     * must already hold), so they may accept any origin WITHOUT credentials. This is
+     * what lets an accountability partner open the emailed link and confirm from any
+     * host without hitting "Invalid CORS request".
+     */
+    private static final Set<String> PUBLIC_CORS_PATHS = Set.of(
+            "/api/health",
+            "/api/auth/signup",
+            "/api/auth/login",
+            "/api/auth/otp-policy",
+            "/api/auth/forgot-password",
+            "/api/auth/reset-password",
+            "/api/accountability/invite/info",
+            "/api/accountability/invite/respond-public",
+            "/api/accountability/invite/action",
+            "/api/accountability/approve/info",
+            "/api/accountability/approve",
+            "/api/accountability/approve/action",
+            "/api/device/pair/redeem"
+    );
+
     @Bean
     public CorsConfigurationSource corsConfigurationSource() {
+        final CorsConfiguration strict = buildStrictCors();
+        final CorsConfiguration open = buildPublicCors();
+        // Resolve the CORS policy by exact request path instead of relying on pattern
+        // specificity, so the public token endpoints always get the permissive policy
+        // and every other /api/** call stays locked to the explicit configured origins.
+        return request -> {
+            String path = request.getRequestURI();
+            String context = request.getContextPath();
+            if (context != null && !context.isEmpty() && path.startsWith(context)) {
+                path = path.substring(context.length());
+            }
+            if (!path.startsWith("/api/")) {
+                return null;
+            }
+            return PUBLIC_CORS_PATHS.contains(path) ? open : strict;
+        };
+    }
+
+    private CorsConfiguration buildStrictCors() {
         List<String> configured = allowedOrigins == null ? List.of() : Arrays.stream(allowedOrigins.split(","))
                 .map(String::trim)
                 .map(s -> s.replaceAll("/+$", ""))
@@ -63,6 +105,11 @@ public class SecurityConfig {
         if (publicOrigin != null) {
             origins.add(publicOrigin);
         }
+        // A dashboard opened straight from disk (file://) reports the opaque origin
+        // "null"; without it every authenticated call fails the preflight with
+        // "Invalid CORS request". The API authenticates with Bearer tokens only (there
+        // are no auth cookies), so accepting this origin cannot leak credentialed state.
+        origins.add("null");
 
         CorsConfiguration config = new CorsConfiguration();
         config.setAllowedOriginPatterns(new ArrayList<>(origins));
@@ -71,13 +118,23 @@ public class SecurityConfig {
                 "X-Requested-With", "Cache-Control", "If-None-Match"));
         config.setExposedHeaders(List.of("Content-Type"));
         // Credentials stay enabled together with explicit origin patterns (never a "*"
-        // wildcard), so the dashboard and the emailed accept/reject pages can call the
-        // API with the Authorization header without triggering a CORS preflight failure.
+        // wildcard), so the dashboard and the extension can call the API with the
+        // Authorization header without triggering a CORS preflight failure.
         config.setAllowCredentials(true);
         config.setMaxAge(3600L);
-        UrlBasedCorsConfigurationSource source = new UrlBasedCorsConfigurationSource();
-        source.registerCorsConfiguration("/api/**", config);
-        return source;
+        return config;
+    }
+
+    private static CorsConfiguration buildPublicCors() {
+        CorsConfiguration config = new CorsConfiguration();
+        config.setAllowedOriginPatterns(List.of("*"));
+        config.setAllowedMethods(List.of("GET", "POST", "OPTIONS"));
+        config.setAllowedHeaders(List.of("Authorization", "Content-Type", "Accept", "Origin",
+                "X-Requested-With", "Cache-Control"));
+        config.setExposedHeaders(List.of("Content-Type"));
+        config.setAllowCredentials(false);
+        config.setMaxAge(3600L);
+        return config;
     }
 
     private static String extractOrigin(String rawUrl) {

@@ -909,12 +909,24 @@
   async function removeItem(idx){
     const val = currentItems()[idx];
     if(val === undefined) return;
-    // Uninstall Protection: while it is ON, removing an existing keyword/rule must be
-    // authorized (partner approval). The backend enforces this too — this gate only
-    // improves the explanation shown to the user.
+    // Accountability Protection: while it is ON, removing an existing keyword/rule must be
+    // authorized by the partner for THAT SPECIFIC rule. The backend enforces this too — this
+    // gate explains it and drives the approval request. The rule key is derived server-side so
+    // an approval for one entry can never unlock a different one.
     if(state.uninstallProtection && state.uninstallProtection.active){
-      const ok = await gate('Removing blocked items', 'blocklist');
-      if(!ok) return;
+      if(isApiAuthed()){
+        let key = '';
+        try{
+          const st = await MFAuth.request('/accountability/blocklist/approval'
+            + '?listType=' + encodeURIComponent(mainTab)
+            + '&itemType=' + encodeURIComponent(subTab)
+            + '&value=' + encodeURIComponent(val), 'GET');
+          key = (st && st.featureKey) || '';
+        }catch(_e){ key = ''; }
+        if(!key){ toast('Could not verify the accountability status for this item. Nothing was removed.'); return; }
+        const ok = await gate('Remove “' + val + '” from your blocklist', key);
+        if(!ok) return;
+      }
     }
     if(isApiAuthed()){
       try{

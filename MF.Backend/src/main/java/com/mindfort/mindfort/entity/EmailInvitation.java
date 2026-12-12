@@ -13,7 +13,19 @@ import java.time.Instant;
 @Table(name = "email_invitations")
 public class EmailInvitation {
 
-    public enum Status { PENDING, ACCEPTED, REJECTED, REVOKED }
+    /**
+     * Explicit lifecycle: CREATED (persisted, not yet emailed) → SENT (email accepted by
+     * SMTP) → ACCEPTED / REJECTED. FAILED means the invitation email could not be sent and
+     * the link was never delivered. EXPIRED is set when a link is used past its expiry.
+     * PENDING is retained only for rows created before this model existed and is treated
+     * exactly like SENT everywhere.
+     */
+    public enum Status { CREATED, SENT, PENDING, ACCEPTED, REJECTED, EXPIRED, FAILED, REVOKED }
+
+    /** True while an invitation is still awaiting a response (SENT, or legacy PENDING). */
+    public static boolean isOpen(Status status) {
+        return status == Status.SENT || status == Status.PENDING;
+    }
 
     @Id
     @Column(length = 48)

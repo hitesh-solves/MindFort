@@ -500,4 +500,11 @@ public class MindfortController {
         return service.removeFriend(requireUser(auth), id);
     }
 
+    /** Partner-approval status for removing one specific blocklist rule. */
+    @GetMapping("/accountability/blocklist/approval")
+    public Map<String, Object> blocklistApproval(Authentication auth,
+            @RequestParam String listType, @RequestParam String itemType, @RequestParam String value) {
+        return service.blocklistApprovalStatus(requireUser(auth), listType, itemType, value);
+    }
+
 }

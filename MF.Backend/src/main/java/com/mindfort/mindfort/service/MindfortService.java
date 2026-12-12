@@ -7,6 +7,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.TransactionDefinition;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -500,7 +501,7 @@ public class MindfortService {
         approvalRepo.deleteByRequesterIdOrApproverId(uid, uid);
         emailInviteRepo.deleteByInviterId(uid);
         for (EmailInvitation inv : emailInviteRepo.findByInviteeEmailIgnoreCaseOrderByCreatedAtDesc(email)) {
-            if (inv.getStatus() == EmailInvitation.Status.PENDING
+            if (EmailInvitation.isOpen(inv.getStatus())
                     || inv.getStatus() == EmailInvitation.Status.ACCEPTED) {
                 inv.setStatus(EmailInvitation.Status.REVOKED);
                 inv.setRespondedAt(Instant.now());
@@ -892,18 +893,30 @@ public class MindfortService {
                 .findFirst()
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Item not found in list."));
 
-        // Uninstall Protection must be enforced at the rule level, not only in the UI:
-        // while protection is locked, removing an existing keyword/rule requires a
-        // one-time partner approval (authorizeProtectedDisable), otherwise it is refused.
+        // Accountability Protection must be enforced at the rule level, not only in the
+        // UI: while protection is locked, removing an existing keyword/rule requires a
+        // partner approval for THAT SPECIFIC rule. The key is derived from the rule, so an
+        // approval to remove one entry can never authorize removing a different one.
         UserPreferences prefs = getOrCreatePrefs(user);
         refreshExpiredProtection(prefs);
         if (isProtectionLocked(prefs)) {
+            String featureKey = blocklistFeatureKey(listType, itemType, target.getRuleValue());
+            boolean authorized = false;
             try {
-                authorizeProtectedDisable(user, prefs, "blocklist");
-            } catch (ApiException ex) {
+                authorizeProtectedDisable(user, prefs, featureKey);
+                authorized = true;
+            } catch (ApiException notAuthorized) {
+                authorized = false;
+            }
+            if (!authorized) {
+                // Create + email a partner approval request for this specific rule only.
+                // Best-effort and isolated in its own transaction: the rule stays blocked
+                // regardless, and the request survives this method's rollback.
+                createBlocklistApprovalRequestQuietly(user,
+                        "Remove \"" + target.getRuleValue() + "\" from your blocklist", featureKey);
                 throw new ApiException(HttpStatus.FORBIDDEN,
-                        "Uninstall Protection is ON, so blocked items cannot be removed. "
-                        + "Ask your Accountability Partner to approve this change first.");
+                        "Your Accountability Protection is enabled. You need approval from your "
+                        + "Accountability Partner to remove this rule.");
             }
         }
 
@@ -913,6 +926,44 @@ public class MindfortService {
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("removed", value.trim());
         res.put("lists", getLists(user));
+        return res;
+    }
+
+    /** A stable, bounded per-rule key so approvals never leak across different rules. */
+    static String blocklistFeatureKey(BlockRule.ListType listType, BlockRule.ItemType itemType, String value) {
+        String normalized = value == null ? "" : value.trim().toLowerCase(Locale.ROOT);
+        String digest = sha256Hex("blocklist:" + listType.name() + ":" + itemType.name() + ":" + normalized);
+        return "blocklist:" + listType.name() + ":" + itemType.name() + ":" + digest.substring(0, 32);
+    }
+
+    private static String sha256Hex(String value) {
+        try {
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(value.getBytes(StandardCharsets.UTF_8));
+            return HexFormat.of().formatHex(digest);
+        } catch (NoSuchAlgorithmException ex) {
+            throw new IllegalStateException("SHA-256 is unavailable", ex);
+        }
+    }
+
+    private void createBlocklistApprovalRequestQuietly(AppUser user, String label, String featureKey) {
+        try {
+            TransactionTemplate template = new TransactionTemplate(transactionManager);
+            template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+            template.executeWithoutResult(status -> requestApproval(user, label, featureKey));
+        } catch (Exception ignored) {
+            // The approval email is best-effort; the delete stays blocked either way and the
+            // account-level partner status endpoints let the user retry.
+        }
+    }
+
+    /** Status of a pending/approved partner request for one specific blocklist rule. */
+    @Transactional(readOnly = true)
+    public Map<String, Object> blocklistApprovalStatus(AppUser user, String rawListType, String rawItemType, String value) {
+        BlockRule.ListType listType = parseListType(rawListType);
+        BlockRule.ItemType itemType = parseItemType(rawItemType);
+        String key = blocklistFeatureKey(listType, itemType, value);
+        Map<String, Object> res = new LinkedHashMap<>(approvalStatus(user, key));
+        res.put("featureKey", key);
         return res;
     }
 
@@ -1994,25 +2045,24 @@ public class MindfortService {
         }
 
         Instant now = Instant.now();
-        List<EmailInvitation.Status> activeEmail = List.of(
-                EmailInvitation.Status.PENDING, EmailInvitation.Status.ACCEPTED);
         for (EmailInvitation old : emailInviteRepo.findByInviterIdOrderByCreatedAtDesc(inviter.getId())) {
             if (old.getInviteeEmail().equalsIgnoreCase(email)
-                    && old.getStatus() == EmailInvitation.Status.PENDING
+                    && EmailInvitation.isOpen(old.getStatus())
                     && (old.getTokenExpiresAt() == null || !old.getTokenExpiresAt().isAfter(now))) {
-                old.setStatus(EmailInvitation.Status.REVOKED);
+                old.setStatus(EmailInvitation.Status.EXPIRED);
                 old.setRespondedAt(now);
                 emailInviteRepo.save(old);
             }
         }
         boolean emailPairExists = emailInviteRepo.findByInviterIdOrderByCreatedAtDesc(inviter.getId()).stream()
                 .anyMatch(old -> old.getInviteeEmail().equalsIgnoreCase(email)
-                        && activeEmail.contains(old.getStatus()));
+                        && (EmailInvitation.isOpen(old.getStatus())
+                        || old.getStatus() == EmailInvitation.Status.ACCEPTED));
         boolean reverseEmailPairExists = emailInviteRepo
                 .findByInviteeEmailIgnoreCaseOrderByCreatedAtDesc(inviterEmail).stream()
                 .anyMatch(old -> old.getInviter().getEmail().equalsIgnoreCase(email)
                         && (old.getStatus() == EmailInvitation.Status.ACCEPTED
-                        || (old.getStatus() == EmailInvitation.Status.PENDING
+                        || (EmailInvitation.isOpen(old.getStatus())
                         && old.getTokenExpiresAt() != null && old.getTokenExpiresAt().isAfter(now))));
         Optional<AppUser> existing = findUserByEmail(email);
         List<FriendInvitation.Status> activeFriends = List.of(
@@ -2035,14 +2085,21 @@ public class MindfortService {
         inv.setInviteeEmail(email);
         inv.setTokenHash(hashResetToken(token));
         inv.setTokenExpiresAt(now.plus(7, ChronoUnit.DAYS));
-        emailInviteRepo.save(inv);
+        // Persist CREATED in its own transaction so the row (and a truthful FAILED/SENT
+        // status) survives even if email delivery fails and this method rolls back.
+        inv.setStatus(EmailInvitation.Status.CREATED);
+        persistInvitation(inv);
 
         String link = resolvePublicBaseUrl(baseUrlOverride)
                 + "/api/accountability/invite/action?token=" + token;
         if (!emailService.sendFriendInviteEmail(email, inviterEmail, link)) {
+            updateInvitationStatus(inv, EmailInvitation.Status.FAILED);
             throw new ApiException(HttpStatus.BAD_GATEWAY,
-                    "Invitation email could not be sent. No pending request was created.");
+                    "Invitation email to " + email + " could not be sent, so no active "
+                    + "invitation was created. Check the mail configuration and try again.");
         }
+        updateInvitationStatus(inv, EmailInvitation.Status.SENT);
+
         UserPreferences prefs = getOrCreatePrefs(inviter);
         prefs.setPartnerMode("friend");
         prefs.setPartnerEmail(email);
@@ -2052,9 +2109,26 @@ public class MindfortService {
         Map<String, Object> res = new LinkedHashMap<>();
         res.put("invited", true);
         res.put("email", email);
-        res.put("status", "pending");
+        res.put("status", "sent");
         res.put("message", "Accountability Partner request sent to " + email + ".");
         return res;
+    }
+
+    /** Commit an invitation insert independently of the surrounding transaction. */
+    private void persistInvitation(EmailInvitation inv) {
+        TransactionTemplate template = new TransactionTemplate(transactionManager);
+        template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        template.executeWithoutResult(status -> emailInviteRepo.save(inv));
+    }
+
+    /** Commit a status change independently, so a later rollback cannot erase it. */
+    private void updateInvitationStatus(EmailInvitation inv, EmailInvitation.Status next) {
+        TransactionTemplate template = new TransactionTemplate(transactionManager);
+        template.setPropagationBehavior(TransactionDefinition.PROPAGATION_REQUIRES_NEW);
+        template.executeWithoutResult(status -> {
+            inv.setStatus(next);
+            emailInviteRepo.save(inv);
+        });
     }
     /** Public invite details for the emailed token link. Never mutates state. */
     @Transactional(readOnly = true)
@@ -2092,7 +2166,7 @@ public class MindfortService {
     }
 
     private Map<String, Object> decideEmailInvite(EmailInvitation inv, AppUser recipient, boolean accept) {
-        if (inv.getStatus() != EmailInvitation.Status.PENDING
+        if (!EmailInvitation.isOpen(inv.getStatus())
                 || inv.getTokenExpiresAt() == null
                 || !inv.getTokenExpiresAt().isAfter(Instant.now())) {
             throw new ApiException(HttpStatus.CONFLICT, "This invitation has already been answered or expired.");
@@ -2123,7 +2197,7 @@ public class MindfortService {
             throw new ApiException(HttpStatus.FORBIDDEN,
                     "This invitation was sent to a different email address.");
         }
-        if (inv.getStatus() != EmailInvitation.Status.PENDING
+        if (!EmailInvitation.isOpen(inv.getStatus())
                 || !inv.getTokenExpiresAt().isAfter(Instant.now())) {
             throw new ApiException(HttpStatus.GONE, "This invitation is no longer valid.");
         }
@@ -2164,7 +2238,7 @@ public class MindfortService {
         EmailInvitation inv = emailInviteRepo.findByTokenHash(hashResetToken(t))
                 .orElseThrow(() -> new ApiException(HttpStatus.GONE,
                         "Invitation link is invalid or has expired."));
-        if (inv.getStatus() != EmailInvitation.Status.PENDING
+        if (!EmailInvitation.isOpen(inv.getStatus())
                 || inv.getTokenExpiresAt() == null
                 || !inv.getTokenExpiresAt().isAfter(Instant.now())) {
             throw new ApiException(HttpStatus.GONE,
@@ -2205,7 +2279,7 @@ public class MindfortService {
         List<Map<String, Object>> sent = new ArrayList<>();
         for (EmailInvitation inv : emailInviteRepo.findByInviterIdOrderByCreatedAtDesc(user.getId())) {
             if (inv.getStatus() == EmailInvitation.Status.REVOKED) continue;
-            if (inv.getStatus() == EmailInvitation.Status.PENDING
+            if (EmailInvitation.isOpen(inv.getStatus())
                     && (inv.getTokenExpiresAt() == null || !inv.getTokenExpiresAt().isAfter(Instant.now()))) continue;
             // hide invites already covered by an active friend relationship so
             // the same email never appears as both Connected and Pending
@@ -2230,7 +2304,7 @@ public class MindfortService {
         for (EmailInvitation inv : emailInviteRepo
                 .findByInviteeEmailIgnoreCaseOrderByCreatedAtDesc(user.getEmail())) {
             if (inv.getStatus() == EmailInvitation.Status.REVOKED) continue;
-            if (inv.getStatus() == EmailInvitation.Status.PENDING
+            if (EmailInvitation.isOpen(inv.getStatus())
                     && (inv.getTokenExpiresAt() == null || !inv.getTokenExpiresAt().isAfter(Instant.now()))) continue;
             String inviterId = inv.getInviter().getId(), inviteeId = user.getId();
             List<FriendInvitation.Status> activeFriends = List.of(
@@ -2311,7 +2385,7 @@ public class MindfortService {
         if (!inv.getInviter().getId().equals(user.getId())) {
             throw new ApiException(HttpStatus.FORBIDDEN, "Not your invitation.");
         }
-        if (inv.getStatus() == EmailInvitation.Status.PENDING) {
+        if (EmailInvitation.isOpen(inv.getStatus())) {
             inv.setStatus(EmailInvitation.Status.REVOKED);
             inv.setRespondedAt(Instant.now());
             emailInviteRepo.save(inv);
@@ -2421,7 +2495,7 @@ public class MindfortService {
         if (inviteeEmail == null) return;
         for (EmailInvitation emailInvite : emailInviteRepo.findByInviterIdOrderByCreatedAtDesc(inviter.getId())) {
             if (emailInvite.getInviteeEmail().equalsIgnoreCase(inviteeEmail)
-                    && (emailInvite.getStatus() == EmailInvitation.Status.PENDING
+                    && (EmailInvitation.isOpen(emailInvite.getStatus())
                     || emailInvite.getStatus() == EmailInvitation.Status.ACCEPTED)) {
                 emailInvite.setStatus(EmailInvitation.Status.REVOKED);
                 emailInvite.setRespondedAt(Instant.now());
@@ -2471,7 +2545,7 @@ public class MindfortService {
         } else {
             for (EmailInvitation invitation : emailInviteRepo.findByInviteeEmailIgnoreCaseOrderByCreatedAtDesc(user.getEmail())) {
                 if (invitation.getInviter().getEmail().equalsIgnoreCase(cleanPartner)
-                        && (invitation.getStatus() == EmailInvitation.Status.PENDING
+                        && (EmailInvitation.isOpen(invitation.getStatus())
                             || invitation.getStatus() == EmailInvitation.Status.ACCEPTED)) {
                     invitation.setStatus(EmailInvitation.Status.REVOKED);
                     invitation.setRespondedAt(Instant.now());
@@ -2573,10 +2647,12 @@ public class MindfortService {
         String token = generateResetToken();
         ApprovalRequest req = new ApprovalRequest();
         req.setRequesterId(requester.getId());
-        // Older H2 schemas may still have the former approver_id NOT NULL constraint;
-        // retain insert compatibility for email-only partners without storing raw email.
+        // approver_id is a legacy 36-char column; store a bounded synthetic id for
+        // email-only partners (the real identity lives in approver_email). Writing the
+        // full "email:<sha256>" string here overflowed the column and made every insert
+        // fail at commit, so the emailed approval token was never stored.
         req.setApproverId(userRepo.findByEmail(approverEmail).map(AppUser::getId)
-                .orElseGet(() -> "email:" + hashResetToken("approver:" + approverEmail)));
+                .orElseGet(() -> "e:" + hashResetToken("approver:" + approverEmail).substring(0, 34)));
         req.setApproverEmail(approverEmail);
         req.setFeatureLabel(label);
         req.setFeatureKey(key);
