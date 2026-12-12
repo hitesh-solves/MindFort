@@ -804,7 +804,8 @@ class MindfortApplicationTests {
 
 		AtomicReference<String> approvalLink = new AtomicReference<>();
 		doAnswer(inv -> { approvalLink.set(inv.getArgument(3)); return true; })
-				.when(emailService).sendApprovalRequestEmail(anyString(), anyString(), anyString(), anyString());
+				.when(emailService).sendApprovalRequestEmail(anyString(), anyString(), anyString(),
+						anyString(), anyString(), anyString());
 
 		service.addBlockRule(user, "block", "sites", "youtube.com", null);
 		service.addBlockRule(user, "block", "sites", "facebook.com", null);
@@ -816,22 +817,33 @@ class MindfortApplicationTests {
 		assertEquals(HttpStatus.FORBIDDEN, refused.getStatus());
 		assertEquals("Your Accountability Protection is enabled. You need approval from your "
 				+ "Accountability Partner to remove this rule.", refused.getMessage());
-		// The rule must still be there while approval is pending.
-		assertThrows(ApiException.class, () -> service.removeBlockRule(user, "block", "sites", "youtube.com"));
+		// Every entry must still be present while the approval is pending.
+		assertTrue(blockSites(user).contains("youtube.com"));
+		assertTrue(blockSites(user).contains("facebook.com"));
 
-		// Partner approves THAT rule; consuming the approval authorizes only this rule.
-		service.respondToApproval(invitationToken(approvalLink.get()), true);
-		String ruleKey = (String) service
-				.blocklistApprovalStatus(user, "block", "sites", "youtube.com").get("featureKey");
-		assertTrue(service.consumeApproval(user, ruleKey));
-		service.removeBlockRule(user, "block", "sites", "youtube.com");
+		// The partner approves THAT rule; the backend executes the deletion of exactly this rule.
+		Map<String, Object> decision = service.respondToApproval(invitationToken(approvalLink.get()), true);
+		assertEquals("approved", decision.get("decision"));
+		assertEquals(Boolean.TRUE, decision.get("executed"));
+		assertFalse(blockSites(user).contains("youtube.com"), "Only the approved rule may be removed");
+		assertTrue(blockSites(user).contains("facebook.com"), "Unapproved rules must be untouched");
 
-		// An approval for the blocked rule must NOT unlock a different rule.
+		// A replayed approval link cannot authorize anything a second time.
+		assertEquals(HttpStatus.GONE, assertThrows(ApiException.class,
+				() -> service.respondToApproval(invitationToken(approvalLink.get()), true)).getStatus());
+
+		// Deleting a different rule still needs its own, separate approval.
 		ApiException otherRefused = assertThrows(ApiException.class,
 				() -> service.removeBlockRule(user, "block", "sites", "facebook.com"));
 		assertEquals(HttpStatus.FORBIDDEN, otherRefused.getStatus());
 
 		service.deleteAccount(user);
+	}
+
+	@SuppressWarnings("unchecked")
+	private List<String> blockSites(AppUser user) {
+		Map<String, Object> block = (Map<String, Object>) service.getLists(user).get("block");
+		return (List<String>) block.get("sites");
 	}
 
 	@Test
@@ -841,5 +853,174 @@ class MindfortApplicationTests {
 		Map<String, Object> removed = service.removeBlockRule(user, "block", "sites", "youtube.com");
 		assertEquals("youtube.com", removed.get("removed"));
 		service.deleteAccount(user);
+	}
+
+	/* ----- Uninstall Protection disable flow (mode-dependent) ----- */
+
+	/** Establishes an accepted email-based Accountability Partner and returns that address. */
+	private String connectEmailPartner(AppUser user) {
+		AtomicReference<String> inviteLink = new AtomicReference<>();
+		doAnswer(inv -> { inviteLink.set(inv.getArgument(2)); return true; })
+				.when(emailService).sendFriendInviteEmail(anyString(), anyString(), anyString());
+		String partnerEmail = "partner-" + System.nanoTime() + "@gmail.com";
+		service.inviteFriend(user, partnerEmail);
+		service.respondEmailInvitePublic(invitationToken(inviteLink.get()), true);
+		return partnerEmail;
+	}
+
+	/** Captures the recipient and the action link of the next approval email. */
+	private AtomicReference<String> captureApprovalEmail(AtomicReference<String> recipientToFill) {
+		AtomicReference<String> link = new AtomicReference<>();
+		doAnswer(inv -> {
+			if (recipientToFill != null) recipientToFill.set(inv.getArgument(0));
+			link.set(inv.getArgument(3));
+			return true;
+		}).when(emailService).sendApprovalRequestEmail(anyString(), anyString(), anyString(),
+				anyString(), anyString(), anyString());
+		return link;
+	}
+
+	@Test
+	void uninstallProtectionCannotBeTurnedOffThroughTheGenericSettingsWrite() {
+		AppUser user = createVerifiedUser("uninstall-bypass");
+		service.startUninstallProtection(user, 3);
+		// The dedicated disable flow is the only way off; a raw settings write is refused.
+		ApiException blocked = assertThrows(ApiException.class,
+				() -> service.saveUserData(user, Map.of("toggles", Map.of("uninstall", false))));
+		assertEquals(HttpStatus.FORBIDDEN, blocked.getStatus());
+		assertEquals(true, service.uninstallDisableStatus(user).get("protectionActive"));
+		service.deleteAccount(user);
+	}
+
+	@Test
+	void myselfUninstallDisableRequiresTheExactPhraseAndTheServerWaitingPeriod() {
+		AppUser user = createVerifiedUser("uninstall-myself");
+		service.startUninstallProtection(user, 3);
+
+		Map<String, Object> first = service.startUninstallDisable(user);
+		assertEquals("myself", first.get("mode"));
+		String phrase = String.valueOf(first.get("phrase"));
+		assertFalse(phrase.isBlank());
+		long unlockAt = ((Number) first.get("unlockAt")).longValue();
+		assertTrue(unlockAt > System.currentTimeMillis(), "the waiting period must be in the future");
+		assertTrue(((Number) first.get("remainingMillis")).longValue() > 0);
+
+		// Asking again (a page refresh) must not reset the waiting period or reuse a fixed phrase.
+		Map<String, Object> again = service.startUninstallDisable(user);
+		assertEquals(unlockAt, ((Number) again.get("unlockAt")).longValue());
+		String phrase2 = String.valueOf(again.get("phrase"));
+		assertNotEquals(phrase, phrase2, "a fresh random phrase must be issued each attempt");
+
+		// Wrong text is rejected and nothing changes.
+		assertEquals(HttpStatus.BAD_REQUEST, assertThrows(ApiException.class,
+				() -> service.confirmUninstallDisable(user, "definitely-not-the-phrase")).getStatus());
+		assertEquals(true, service.uninstallDisableStatus(user).get("protectionActive"));
+
+		// Correct text before the waiting period only confirms; protection stays ON.
+		Map<String, Object> early = service.confirmUninstallDisable(user, phrase2);
+		assertEquals(true, early.get("confirmed"));
+		assertEquals(false, early.get("disabled"));
+		assertTrue(((Number) early.get("remainingMillis")).longValue() > 0);
+		assertEquals(true, service.uninstallDisableStatus(user).get("protectionActive"));
+
+		// Simulate the waiting period elapsing on the server (the browser clock is irrelevant).
+		UserPreferences prefs = preferencesRepository.findById(user.getId()).orElseThrow();
+		String[] parts = prefs.getPendingSelfUninstallJson().split("\\|", 4);
+		prefs.setPendingSelfUninstallJson(parts[0] + "|" + parts[1] + "|" + parts[2] + "|"
+				+ (System.currentTimeMillis() - 1000));
+		preferencesRepository.save(prefs);
+
+		Map<String, Object> done = service.confirmUninstallDisable(user, phrase2);
+		assertEquals(true, done.get("disabled"));
+		assertEquals(false, service.uninstallDisableStatus(user).get("protectionActive"));
+		service.deleteAccount(user);
+	}
+
+	@Test
+	void friendModeUninstallDisableEmailsTheAcceptedPartnerAndStaysOnUntilApproved() {
+		AppUser user = createVerifiedUser("uninstall-friend");
+		String partnerEmail = connectEmailPartner(user);
+		service.startUninstallProtection(user, 3);
+
+		AtomicReference<String> recipient = new AtomicReference<>();
+		AtomicReference<String> approvalLink = captureApprovalEmail(recipient);
+
+		Map<String, Object> started = service.startUninstallDisable(user);
+		assertEquals("friend", started.get("mode"));
+		// The email must go to the accepted partner, not the account owner.
+		assertEquals(partnerEmail, recipient.get());
+		assertFalse(partnerEmail.equalsIgnoreCase(user.getEmail()));
+
+		// Protection remains ON while the request is pending.
+		assertEquals(true, service.uninstallDisableStatus(user).get("protectionActive"));
+		assertEquals("pending", service.uninstallDisableStatus(user).get("status"));
+
+		// The partner approves: the backend turns the protection off exactly once.
+		Map<String, Object> decision = service.respondToApproval(invitationToken(approvalLink.get()), true);
+		assertEquals("approved", decision.get("decision"));
+		assertEquals(Boolean.TRUE, decision.get("executed"));
+		assertEquals(false, service.uninstallDisableStatus(user).get("protectionActive"));
+		// A replayed approval link can never run the action twice.
+		assertEquals(HttpStatus.GONE, assertThrows(ApiException.class,
+				() -> service.respondToApproval(invitationToken(approvalLink.get()), true)).getStatus());
+		service.deleteAccount(user);
+	}
+
+	/* ----- Accountability Partner removal lifecycle ----- */
+
+	@Test
+	void removingAnActivePartnerNeedsApprovalAndAllowsReInvitationAfterwards() {
+		AppUser user = createVerifiedUser("partner-remove");
+		String partnerEmail = connectEmailPartner(user);
+		service.startUninstallProtection(user, 3);
+
+		AtomicReference<String> approvalLink = captureApprovalEmail(null);
+		Map<String, Object> request = service.removeAccountabilityPartner(user);
+		assertEquals(true, request.get("removalPending"));
+		assertEquals(false, request.get("removed"));
+		// The relationship stays active while the request is pending.
+		assertEquals(partnerEmail, service.getSettings(user).get("partnerEmail"));
+		assertEquals("pending", service.partnerRemovalStatus(user).get("status"));
+
+		Map<String, Object> decision = service.respondToApproval(invitationToken(approvalLink.get()), true);
+		assertEquals("approved", decision.get("decision"));
+		assertEquals("", service.getSettings(user).get("partnerEmail"));
+
+		// A previously removed partner can be invited again (history is retained, not deleted).
+		service.inviteFriend(user, partnerEmail);
+		assertEquals(partnerEmail, service.getSettings(user).get("partnerEmail"));
+		// ...but a second active invitation for the same address is still blocked.
+		ApiException duplicate = assertThrows(ApiException.class,
+				() -> service.inviteFriend(user, partnerEmail));
+		assertEquals(HttpStatus.CONFLICT, duplicate.getStatus());
+		service.deleteAccount(user);
+	}
+
+	@Test
+	void rejectingAPartnerRemovalKeepsTheRelationshipActive() {
+		AppUser user = createVerifiedUser("partner-remove-reject");
+		String partnerEmail = connectEmailPartner(user);
+		service.startUninstallProtection(user, 3);
+
+		AtomicReference<String> approvalLink = captureApprovalEmail(null);
+		service.removeAccountabilityPartner(user);
+		Map<String, Object> decision = service.respondToApproval(invitationToken(approvalLink.get()), false);
+		assertEquals("rejected", decision.get("decision"));
+		assertEquals(false, decision.get("executed"));
+		// The rejected removal must leave the relationship exactly as it was.
+		assertEquals(partnerEmail, service.getSettings(user).get("partnerEmail"));
+		assertEquals("rejected", service.partnerRemovalStatus(user).get("status"));
+		service.deleteAccount(user);
+	}
+
+	@Test
+	void recoveryEndsAnUnreachablePartnershipOnlyWhileProtectionIsOff() {
+		AppUser user = createVerifiedUser("partner-recovery");
+		String partnerEmail = connectEmailPartner(user);
+		service.startUninstallProtection(user, 3);
+		// Recovery is not a shortcut out of an active protection period.
+		assertEquals(HttpStatus.CONFLICT, assertThrows(ApiException.class,
+				() -> service.recoverAccountabilityPartner(user)).getStatus());
+		assertEquals(partnerEmail, service.getSettings(user).get("partnerEmail"));
 	}
 }
