@@ -12,13 +12,20 @@ function isTelegramDiscoveryLabel(value) {
 
 function isTelegramSearchInput(el) {
   if (!el) return false;
+  // Telegram Web A/K have shipped several search-field shapes; match the
+  // placeholder/aria-label first, then fall back to a "search" class hint.
+  const searchy = value => /(^|[-_\s])search([-_\s]|$)/i.test(String(value || ''));
   if (el.tagName === 'INPUT') {
     const ph = (el.getAttribute('placeholder') || '').toLowerCase();
-    return /search/.test(ph);
+    const aria = (el.getAttribute('aria-label') || '').toLowerCase();
+    if (/search/.test(ph) || /search/.test(aria)) return true;
+    const classes = `${el.className || ''} ${el.parentElement?.className || ''}`;
+    return searchy(classes);
   }
   // Telegram Web A/K render search as a contenteditable field.
-  if (el.isContentEditable) {
-    const label = (el.getAttribute('aria-label') || el.getAttribute('data-placeholder') || '').toLowerCase();
+  if (el.isContentEditable || el.getAttribute('contenteditable') === 'true') {
+    const label = (el.getAttribute('aria-label') || el.getAttribute('data-placeholder')
+      || el.className || '').toLowerCase();
     return /search/.test(label);
   }
   return false;

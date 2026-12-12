@@ -208,7 +208,7 @@ async function filter() {
 }
 
 if (typeof location !== 'undefined' && typeof document !== 'undefined'
-    && isSearchHost(hostOf(location.hostname))) {
+    && isSearchHost(location.hostname.toLowerCase())) {
   // run after results render; re-run on SPA navigations
   setTimeout(filter, 800);
   setTimeout(filter, 2500);
