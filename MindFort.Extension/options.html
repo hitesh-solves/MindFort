@@ -1,14 +1,99 @@
-<!doctype html><html><head><meta charset="utf-8"><title>MindFort options</title>
-<style>body{font-family:system-ui,sans-serif;max-width:520px;margin:40px auto;padding:0 20px}
-label{display:block;margin:14px 0 4px;font-weight:600}input{width:100%;padding:8px;box-sizing:border-box}
-button{margin-top:16px;padding:10px 18px;background:#e2503c;color:#fff;border:0;border-radius:8px;cursor:pointer}
-#st{margin-top:14px;font-size:13px;color:#555;white-space:pre-line}</style></head>
-<body><h1>MindFort Web Protection</h1>
-<p>This extension enforces your MindFort rules <b>in this browser only</b>. It is not system-wide protection — other browsers and apps are unaffected.</p>
-<label>Backend API base URL</label><input id="api" placeholder="http://localhost:8080/api">
-<label>Pairing code (easiest)</label>
-<div style="display:flex;gap:8px"><input id="pcode" placeholder="8-digit code from dashboard" style="flex:1"><button id="pair" type="button" style="margin:0;background:#2e7d32">Pair</button></div>
-<label>…or session token</label><input id="tok" type="password" placeholder="Paste your MindFort session token">
-<p><small>Get your token from the dashboard: log in, then run <code>MFAuth.token()</code> in the browser console, or copy it from Application → Local Storage.</small></p>
-<button id="save">Save &amp; sync</button><div id="st"></div>
-<script src="options.js"></script></body></html>
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>MindFort Browser Connection</title>
+  <style>
+    :root{
+      --bg:#f6f7f9; --card:#fff; --ink:#1c2230; --muted:#6b7280;
+      --coral:#ef5b4e; --coral-d:#d9483c; --coral-soft:#fdecea; --coral-line:#f6c9c4;
+      --border:#e3e6ec; --ok:#18794e; --ok-bg:#e7f5ed; --ok-line:#bfe6c8;
+      --err:#b42318; --err-bg:#fdecea; --err-line:#f5c3ba;
+    }
+    *{box-sizing:border-box;margin:0;padding:0}
+    body{font-family:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--ink);padding:28px 16px;line-height:1.5}
+    .wrap{max-width:560px;margin:0 auto}
+    .brand{display:flex;align-items:center;gap:10px;margin-bottom:18px}
+    .brand svg{width:28px;height:28px;flex:none}
+    .brand h1{font-size:1.3rem;font-weight:700;letter-spacing:-.01em}
+    .card{background:var(--card);border:1px solid var(--border);border-radius:16px;padding:22px;margin-bottom:14px;box-shadow:0 1px 2px rgba(16,24,40,.04)}
+    .card h2{font-size:1.05rem;font-weight:700;margin-bottom:6px}
+    .sub{color:var(--muted);font-size:.9rem;margin-bottom:14px}
+    .step-badge{display:inline-block;font-size:.74rem;font-weight:700;text-transform:uppercase;letter-spacing:.06em;color:var(--coral-d);background:var(--coral-soft);border:1px solid var(--coral-line);border-radius:999px;padding:3px 10px;margin-bottom:8px}
+    .steps{margin:6px 0 0 20px;font-size:.92rem;color:#374151}
+    .steps li{margin-bottom:6px;padding-left:4px}
+    .pair-row{display:flex;gap:10px;margin-top:8px;flex-wrap:wrap}
+    label{display:block;font-size:.84rem;font-weight:600;color:var(--muted);margin-bottom:6px}
+    input{width:100%;height:44px;padding:0 14px;border:1.5px solid var(--border);border-radius:12px;font-size:.96rem;color:var(--ink);background:#fff}
+    input:focus{outline:none;border-color:var(--coral)}
+    #pcode{flex:1 1 220px;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:1.12rem;letter-spacing:.14em;text-align:center}
+    button{height:44px;padding:0 20px;border:0;border-radius:12px;font-size:.95rem;font-weight:600;cursor:pointer;background:var(--coral);color:#fff;transition:background .15s}
+    button:hover{background:var(--coral-d)}
+    button:disabled{opacity:.6;cursor:default}
+    button.quiet{background:#fff;color:var(--ink);border:1.5px solid var(--border)}
+    button.quiet:hover{border-color:var(--coral);color:var(--coral-d);background:#fff}
+    #st{margin-top:14px;padding:12px 14px;border-radius:12px;font-size:.89rem;white-space:pre-line;border:1px solid var(--border);background:var(--bg);color:#4b5260}
+    #st.ok{background:var(--ok-bg);border-color:var(--ok-line);color:var(--ok)}
+    #st.err{background:var(--err-bg);border-color:var(--err-line);color:var(--err)}
+    details{font-size:.9rem}
+    summary{cursor:pointer;font-weight:600;color:var(--muted);list-style:none;display:flex;align-items:center;justify-content:space-between}
+    summary::-webkit-details-marker{display:none}
+    summary::after{content:"+";font-size:1.1rem}
+    details[open] summary::after{content:"\2212"}
+    .adv-body{margin-top:14px;padding-top:14px;border-top:1px solid var(--border)}
+    .adv-field{margin-bottom:12px}
+    .note{font-size:.82rem;color:var(--muted);margin-top:6px}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="brand">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2 4 5v6c0 5 3.4 9.4 8 11 4.6-1.6 8-6 8-11V5z" fill="#ef5b4e"/><path d="M8.6 12.2l2.5 2.5 4.4-4.9" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+      <h1>MindFort Browser Connection</h1>
+    </div>
+
+    <div class="card">
+      <span class="step-badge">Step 1 &mdash; Get Your Code</span>
+      <h2>Copy your pairing code from the MindFort dashboard</h2>
+      <ol class="steps">
+        <li>Open your MindFort dashboard and sign in to your account.</li>
+        <li>Go to the <strong>Account</strong> tab.</li>
+        <li>Click <strong>Connect browser extension</strong> to generate an 8-digit pairing code.</li>
+        <li>Click <strong>Copy Code</strong>.</li>
+      </ol>
+    </div>
+
+    <div class="card">
+      <span class="step-badge">Step 2 &mdash; Pair This Browser</span>
+      <h2>Paste Pairing Code</h2>
+      <p class="sub">Paste the 8-digit code from Step 1 below to link this browser to your MindFort account.</p>
+      <label for="pcode">8-digit pairing code</label>
+      <div class="pair-row">
+        <input id="pcode" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="12" placeholder="12345678">
+        <button id="pair" type="button">Pair Browser</button>
+      </div>
+      <div id="st" role="status" aria-live="polite">Not connected yet. Follow Steps 1 and 2 above to pair this browser.</div>
+    </div>
+
+    <div class="card">
+      <details>
+        <summary>Advanced Settings (API URL &amp; manual token)</summary>
+        <div class="adv-body">
+          <div class="adv-field">
+            <label for="api">Backend API base URL</label>
+            <input id="api" placeholder="http://localhost:8080/api">
+            <p class="note">Only change this if your MindFort server runs on a different address.</p>
+          </div>
+          <div class="adv-field">
+            <label for="tok">Manual session token (optional)</label>
+            <input id="tok" type="password" placeholder="Only needed if not using a pairing code">
+          </div>
+          <button id="save" type="button" class="quiet">Save &amp; Sync</button>
+        </div>
+      </details>
+    </div>
+  </div>
+  <script src="options.js"></script>
+</body>
+</html>

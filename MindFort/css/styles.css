@@ -272,3 +272,38 @@ select.dd{width:100%;border:1.5px solid var(--border);border-radius:12px;padding
 @media (prefers-reduced-motion:reduce){*{transition:none!important}}
 .pill-ok{background:#e8f5ec;color:#1e7d3c;border-color:#bfe6c8}
 .pill-warn{background:#fdecea;color:#c0392b;border-color:#f3c1bb}
+
+/* browser pairing dialog */
+dialog.dlg-wide{width:min(94vw,520px);padding:26px}
+.pair-head{margin-bottom:16px}
+.pair-head h3{font-size:1.22rem;font-weight:700;margin-bottom:4px;color:var(--ink)}
+.pair-sub{color:var(--muted);font-size:.92rem;margin:0}
+.pair-section{background:var(--bg);border:1px solid var(--border);border-radius:14px;padding:16px;margin-bottom:14px}
+.pair-section-label{font-size:.82rem;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--coral-d);margin-bottom:6px}
+.pair-hint{font-size:.88rem;color:#4b5260;margin:0 0 12px;line-height:1.45}
+.pair-code-box{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12px;background:#fff;border:1.5px solid var(--coral-line);border-radius:12px;padding:12px 14px}
+.pair-code{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:1.55rem;font-weight:700;letter-spacing:.18em;color:var(--ink);user-select:all}
+.pair-code-actions{display:flex;gap:8px;flex-wrap:wrap}
+.pair-code-actions .pill{height:36px;padding:0 14px;font-size:.86rem}
+.pair-section .form-msg{margin:10px 0 0}
+.pair-steps{margin:8px 0 0 20px;color:#374151;font-size:.9rem;line-height:1.6}
+.pair-steps li{margin-bottom:6px;padding-left:4px}
+.pair-steps li:last-child{margin-bottom:0}
+
+/* prominent Myself mode confirmation dialog */
+dialog.dlg-myself{width:min(94vw,560px);padding:28px 28px 24px}
+.myself-head{margin-bottom:16px}
+.myself-head h3{font-size:1.3rem;font-weight:700;color:var(--ink);margin-bottom:6px}
+.myself-sub{font-size:.9rem;color:var(--coral-d);font-weight:600;margin:0}
+.myself-warning{background:var(--coral-soft);border:1.5px solid var(--coral-line);border-radius:14px;padding:18px 20px;margin-bottom:18px}
+.myself-warning p{font-size:.97rem;line-height:1.6;color:var(--ink);margin:0 0 10px}
+.myself-warning p:last-child{margin-bottom:0;font-weight:600}
+.myself-ack{display:flex;align-items:flex-start;gap:12px;padding:14px 16px;border:1.5px solid var(--border);border-radius:12px;background:#fff;margin-bottom:18px;cursor:pointer;font-size:.92rem;line-height:1.5;color:#2f3644}
+.myself-ack input[type="checkbox"]{width:20px;height:20px;margin:2px 0 0;flex:none;accent-color:var(--coral);cursor:pointer}
+.myself-challenge{background:var(--bg);border:1px solid var(--border);border-radius:14px;padding:16px 18px;margin-bottom:14px}
+.myself-challenge-label{font-size:.78rem;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin-bottom:8px}
+.myself-phrase{font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;font-size:1.12rem;font-weight:700;letter-spacing:.04em;color:var(--ink);background:#fff;border:1.5px dashed var(--coral-line);border-radius:10px;padding:12px 14px;margin-bottom:14px;text-align:center;user-select:none;-webkit-user-select:none;overflow-wrap:anywhere}
+.myself-input-wrap{margin:0}
+.myself-input-wrap input{margin-bottom:0;font-family:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace}
+dialog.dlg-myself .form-msg{margin:0 0 12px}
+dialog.dlg-myself .dlg-actions .pill:disabled{opacity:.5;cursor:not-allowed}

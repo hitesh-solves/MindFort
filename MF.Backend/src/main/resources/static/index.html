@@ -174,11 +174,77 @@
   <form method="dialog" id="dlgForm">
     <h3 id="dlgTitle"></h3>
     <p id="dlgBody"></p>
-    <input id="dlgInput" type="text" hidden>
+    <textarea id="dlgInput" rows="4" hidden></textarea>
     <p class="err" id="dlgErr" hidden></p>
     <div class="dlg-actions">
       <button type="button" class="pill pill-outline" id="dlgCancel">Cancel</button>
       <button type="submit" class="pill pill-solid" id="dlgOk">OK</button>
+    </div>
+  </form>
+</dialog>
+<dialog id="pairDlg" class="dlg-wide" aria-labelledby="pairDlgTitle">
+  <div class="pair-head">
+    <h3 id="pairDlgTitle">Connect Browser Extension</h3>
+    <p class="pair-sub">Pair your browser with your MindFort account in a few quick steps.</p>
+  </div>
+
+  <div class="pair-section">
+    <div class="pair-section-label">Step 1 &mdash; Generate &amp; Copy Your Pairing Code</div>
+    <p class="pair-hint">Use this one-time 8-digit code to link your browser extension. It expires in <strong id="pairTimer">5:00</strong>.</p>
+    <div class="pair-code-box">
+      <span class="pair-code" id="pairCode" aria-live="polite">--------</span>
+      <div class="pair-code-actions">
+        <button type="button" class="pill pill-solid" id="pairCopyBtn">Copy Code</button>
+        <button type="button" class="pill pill-outline" id="pairRegenBtn">New Code</button>
+      </div>
+    </div>
+    <p class="form-msg ok" id="pairCopyMsg" role="status" hidden></p>
+    <p class="form-msg err" id="pairErr" role="alert" hidden></p>
+  </div>
+
+  <div class="pair-section">
+    <div class="pair-section-label">Step 2 &mdash; Enter the Code in Your Browser Extension</div>
+    <ol class="pair-steps">
+      <li>Click the <strong>MindFort</strong> icon in your browser toolbar (pin it if hidden).</li>
+      <li>Select <strong>Extension settings</strong> to open the pairing screen.</li>
+      <li>Find the <strong>Paste Pairing Code</strong> box and paste the 8-digit code you copied above.</li>
+      <li>Click <strong>Pair Browser</strong> and wait a moment until it shows <em>Paired &amp; synced</em>.</li>
+    </ol>
+  </div>
+
+  <div class="dlg-actions">
+    <button type="button" class="pill pill-solid" id="pairCloseBtn">Done</button>
+  </div>
+</dialog>
+<dialog id="myselfDlg" class="dlg-myself" aria-labelledby="myselfDlgTitle">
+  <form id="myselfDlgForm" novalidate>
+    <div class="myself-head">
+      <h3 id="myselfDlgTitle">Confirm Myself Accountability Mode</h3>
+      <p class="myself-sub" id="myselfDlgSub" hidden></p>
+    </div>
+
+    <div class="myself-warning">
+      <p>Myself mode means <strong>you</strong> are responsible for your own restrictions — no partner will review or approve changes for you.</p>
+      <p>Do not change or disable accountability protections on impulse. To continue, tick the box below and type the verification text exactly as shown.</p>
+    </div>
+
+    <label class="myself-ack">
+      <input type="checkbox" id="myselfAck">
+      <span>I acknowledge that selecting Myself means I am responsible for my own restrictions, and that accountability protections should not be changed or disabled casually.</span>
+    </label>
+
+    <div class="myself-challenge">
+      <div class="myself-challenge-label">Random verification text</div>
+      <div class="myself-phrase" id="myselfPhrase" aria-live="polite"></div>
+      <label class="field myself-input-wrap" for="myselfInput">Type the verification text exactly as shown
+        <textarea id="myselfInput" rows="6" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Type all lines of the verification text"></textarea>
+      </label>
+    </div>
+
+    <p class="form-msg err" id="myselfErr" role="alert" hidden></p>
+    <div class="dlg-actions">
+      <button type="button" class="pill pill-outline" id="myselfCancel">Cancel</button>
+      <button type="submit" class="pill pill-solid" id="myselfOk" disabled>Confirm Myself Mode</button>
     </div>
   </form>
 </dialog>

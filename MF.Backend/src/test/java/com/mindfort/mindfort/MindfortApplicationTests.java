@@ -898,21 +898,20 @@ class MindfortApplicationTests {
 	}
 
 	@Test
-	void myselfUninstallDisableRequiresTheExactPhraseAndTheServerWaitingPeriod() {
+	void myselfUninstallDisableRequiresTheExactPhraseAndDisablesImmediately() {
 		AppUser user = createVerifiedUser("uninstall-myself");
+		service.saveUserData(user, Map.of("partnerMode", "myself"));
 		service.startUninstallProtection(user, 3);
 
 		Map<String, Object> first = service.startUninstallDisable(user);
 		assertEquals("myself", first.get("mode"));
 		String phrase = String.valueOf(first.get("phrase"));
 		assertFalse(phrase.isBlank());
-		long unlockAt = ((Number) first.get("unlockAt")).longValue();
-		assertTrue(unlockAt > System.currentTimeMillis(), "the waiting period must be in the future");
-		assertTrue(((Number) first.get("remainingMillis")).longValue() > 0);
+		assertEquals(0L, ((Number) first.get("remainingMillis")).longValue(),
+				"Myself mode must not impose a waiting period after the phrase");
 
-		// Asking again (a page refresh) must not reset the waiting period or reuse a fixed phrase.
+		// Asking again (a page refresh) must issue a fresh phrase, not reset a clock.
 		Map<String, Object> again = service.startUninstallDisable(user);
-		assertEquals(unlockAt, ((Number) again.get("unlockAt")).longValue());
 		String phrase2 = String.valueOf(again.get("phrase"));
 		assertNotEquals(phrase, phrase2, "a fresh random phrase must be issued each attempt");
 
@@ -921,20 +920,7 @@ class MindfortApplicationTests {
 				() -> service.confirmUninstallDisable(user, "definitely-not-the-phrase")).getStatus());
 		assertEquals(true, service.uninstallDisableStatus(user).get("protectionActive"));
 
-		// Correct text before the waiting period only confirms; protection stays ON.
-		Map<String, Object> early = service.confirmUninstallDisable(user, phrase2);
-		assertEquals(true, early.get("confirmed"));
-		assertEquals(false, early.get("disabled"));
-		assertTrue(((Number) early.get("remainingMillis")).longValue() > 0);
-		assertEquals(true, service.uninstallDisableStatus(user).get("protectionActive"));
-
-		// Simulate the waiting period elapsing on the server (the browser clock is irrelevant).
-		UserPreferences prefs = preferencesRepository.findById(user.getId()).orElseThrow();
-		String[] parts = prefs.getPendingSelfUninstallJson().split("\\|", 4);
-		prefs.setPendingSelfUninstallJson(parts[0] + "|" + parts[1] + "|" + parts[2] + "|"
-				+ (System.currentTimeMillis() - 1000));
-		preferencesRepository.save(prefs);
-
+		// Correct text disables protection immediately — no second confirmation, no wait.
 		Map<String, Object> done = service.confirmUninstallDisable(user, phrase2);
 		assertEquals(true, done.get("disabled"));
 		assertEquals(false, service.uninstallDisableStatus(user).get("protectionActive"));
@@ -1106,7 +1092,7 @@ class MindfortApplicationTests {
 	}
 
 	@Test
-	void friendToMyselfModeSwitchNeedsConfirmationAndPartnerApproval() {
+	void friendToMyselfModeSwitchNeedsConfirmationAndReleasesProtection() {
 		AppUser user = createVerifiedUser("mode-switch");
 		connectEmailPartner(user);
 		// connectEmailPartner already configured partnerMode=friend + partnerEmail.
@@ -1125,19 +1111,11 @@ class MindfortApplicationTests {
 				"partner:mode:myself", String.valueOf(started.get("phrase")));
 		assertEquals(true, confirmed.get("ready"));
 
-		// Step 2: with protection ON, the partner approval is still required.
-		AtomicReference<String> approvalLink = captureApprovalEmail(null);
-		ApiException refused = assertThrows(ApiException.class,
-				() -> service.saveUserData(user, Map.of("partnerMode", "myself")));
-		assertEquals(HttpStatus.CONFLICT, refused.getStatus());
-		// Pending request: the existing Friend mode is retained, not half-applied.
-		assertEquals("friend", service.getSettings(user).get("partnerMode"));
-		assertEquals("pending", service.getUserData(user).get("modeSwitch") instanceof Map<?, ?> ms
-				? String.valueOf(ms.get("status")) : "missing");
-
-		Map<String, Object> decision = service.respondToApproval(invitationToken(approvalLink.get()), true);
-		assertEquals("approved", decision.get("decision"));
+		// Step 2: the accepted confirmation completes the switch by itself — no partner
+		// approval is required afterwards, and Uninstall Protection is released.
+		service.saveUserData(user, Map.of("partnerMode", "myself"));
 		assertEquals("myself", service.getSettings(user).get("partnerMode"));
+		assertEquals(false, service.uninstallDisableStatus(user).get("protectionActive"));
 		service.deleteAccount(user);
 	}
 

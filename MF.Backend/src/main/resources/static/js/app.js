@@ -124,7 +124,7 @@
       dlg.showModal(); if(input){ inp.focus(); inp.select(); }
     });
   }
-  function closeDlg(val){ if(!dlgDone) return; const d = dlgDone; dlgDone = null; if(dlg.open) dlg.close(); d.res(val); }
+  function closeDlg(val){ if(!dlgDone) return; const d = dlgDone; dlgDone = null; const i=$('dlgInput'); if(i){i.onpaste=null;i.ondrop=null;} if(dlg.open) dlg.close(); d.res(val); }
   $('dlgCancel').onclick = () => closeDlg(null);
   dlg.addEventListener('cancel', e => { e.preventDefault(); closeDlg(null); });
   dlg.addEventListener('click', e => { if(e.target === dlg) closeDlg(null); });
@@ -141,6 +141,19 @@
 
   /* navigation */
   const views = ['blocking','blocklist','account'];
+  function updateAcctNotice(){
+    const u = MFAuth.current();
+    const api = MFAuth.mode() === 'api';
+    if(!u || $('acctIn').hidden) return;
+    const noticeParts = [];
+    if(api && !u.emailVerified){
+      noticeParts.push('Your email is not verified. Use Verify email below to receive and enter the 6-digit code.');
+    }
+    if(protectionIsActive()){
+      noticeParts.push('Uninstall Protection is enabled. Direct logout is restricted until Uninstall Protection is disabled through the authorised process.');
+    }
+    setMsg('acctNotice', noticeParts.join(' '));
+  }
   function route(){
     let v = location.hash.slice(1);
     if(v === 'login'){
@@ -160,6 +173,7 @@
     });
     $('fabFocus').hidden = v !== 'blocking'; $('fabAdd').hidden = v !== 'blocklist';
     $('empty').hidden = v !== 'blocklist' || currentItems().length > 0;
+    if(v === 'account' && MFAuth.current()) updateAcctNotice();
     document.title = v[0].toUpperCase()+v.slice(1)+' · MindFort';
     window.scrollTo(0,0);
   }
@@ -220,7 +234,6 @@
     let left = MYSELF_LIMIT;
     const body = () => `Type the text below exactly within ${left} seconds to turn off “${label}”.\n\n${text}`;
     const p = ask({title:'Type to confirm', body:body(), input:'Type the text here', ok:'Confirm'});
-    $('dlgInput').onpaste = e => e.preventDefault();
     const timer = setInterval(() => {
       left--; $('dlgBody').textContent = body();
       if(left <= 0) closeDlg('__timeout__');
@@ -449,7 +462,14 @@
       pill.textContent=meta.label;
       main.append(email,pill);
       row.append(main); box.append(row);
-      if(currentActive){
+      if(current.status==='accepted' && state.partnerMode!=='friend'){
+        const activate=document.createElement('button'); activate.type='button';
+        activate.className='pill pill-solid';
+        activate.textContent='Switch to Friend mode';
+        activate.onclick=()=>chooseMode('friend', current.email);
+        row.append(activate);
+      }
+      if(currentActive && state.partnerMode==='friend'){
         const remove=document.createElement('button'); remove.type='button';
         remove.className='pill pill-outline partner-remove';
         remove.textContent=current.status==='accepted'?'Remove partner':'Cancel request';
@@ -523,10 +543,13 @@
         if(me&&String(me.email).toLowerCase()===emailValue){toast('Choose someone other than yourself.');return;}
         button.disabled=true; button.textContent='Sending…';
         try{
-          await MFAuth.request('/accountability/friends/invite','POST',{email:emailValue});
-          draftPartnerMode=null; state.partnerMode='friend'; state.partnerEmail=emailValue; save(true);
+          const inviteRes = await MFAuth.request('/accountability/friends/invite','POST',{email:emailValue});
+          if(inviteRes && inviteRes.modeChanged){
+            draftPartnerMode=null; state.partnerMode='friend'; state.partnerEmail=emailValue; save(true);
+          }
+          await syncFromServer();
           await loadFriends();
-          toast('Invitation sent to ' + emailValue);
+          toast((inviteRes && inviteRes.message) || ('Invitation sent to ' + emailValue));
         }catch(e){
           toast(e.message||'The request could not be sent.');
           await loadFriends();
@@ -588,51 +611,193 @@
   function renderPartnerUiOnly(){
     const host=$('partnerOptions'); if(!host) return;
     host.innerHTML='';
-    const mode=draftPartnerMode || state.partnerMode || '';
+    // Always highlight the server-authoritative active mode — never show a draft switch as active.
+    const activeMode=state.partnerMode || '';
     Object.entries(MODES).forEach(([key, value])=>{
-      const b=document.createElement('button'); b.type='button'; b.className='opt'+(mode===key?' on':'');
-      b.setAttribute('role','radio'); b.setAttribute('aria-checked', String(mode===key));
+      const b=document.createElement('button'); b.type='button'; b.className='opt'+(activeMode===key?' on':'');
+      b.setAttribute('role','radio'); b.setAttribute('aria-checked', String(activeMode===key));
       const dot=document.createElement('span'); dot.className='dot';
       const txt=document.createElement('span'); txt.className='opt-t';
       const title=document.createElement('strong'); title.textContent=value.t;
       const desc=document.createElement('small'); desc.textContent=value.d;
       txt.append(title,desc); b.append(dot,txt); b.onclick=()=>chooseMode(key); host.append(b);
     });
-    $('btnPartner').hidden=!mode || mode==='friend';
+    $('btnPartner').hidden=!activeMode || activeMode==='friend';
     const modePending = state.modeSwitch && state.modeSwitch.status === 'pending';
-    $('partnerInstructions').textContent=(mode==='friend'?'Send an invitation to one trusted person.':mode==='myself'?MODES.myself.d:mode==='timedelay'?MODES.timedelay.d:'Choose how you want accountability enforced.')
-      + (modePending ? ' A mode-change request is awaiting your partner\u2019s approval; the current mode stays active until they respond.' : '');
+    const modeRejected = state.modeSwitch && state.modeSwitch.status === 'rejected';
+    let msg = activeMode==='friend'?'Send an invitation to one trusted person.':activeMode==='myself'?MODES.myself.d:activeMode==='timedelay'?MODES.timedelay.d:'Choose how you want accountability enforced.';
+    if(draftPartnerMode==='friend' && activeMode!=='friend'){
+      msg += ' Invite a partner below. Your current mode (' + (MODES[activeMode] ? MODES[activeMode].t : 'none') + ') stays active until the invitation is accepted and you complete the authorization step.';
+    }
+    if(modePending){
+      msg += ' A mode-change request is awaiting your partner\u2019s approval; the current mode stays active until they respond.';
+    }else if(modeRejected){
+      msg += ' Your last mode-change request was rejected by your partner; the current mode remains active.';
+    }
+    $('partnerInstructions').textContent = msg;
   }
   function renderPartner(){
     renderPartnerUiOnly();
     loadFriends();
   }
+  function findAcceptedFriendEmail(){
+    const data = friendsData || {}, ei = data.emailInvites || { sent:[], received:[] };
+    const sentAcc = (ei.sent || []).find(x => String(x.status || '').toLowerCase() === 'accepted');
+    if(sentAcc && sentAcc.email) return String(sentAcc.email).trim().toLowerCase();
+    const recAcc = (ei.received || []).find(x => String(x.status || '').toLowerCase() === 'accepted');
+    if(recAcc && recAcc.fromEmail) return String(recAcc.fromEmail).trim().toLowerCase();
+    const fr = (data.friends || []).find(x => x && x.email);
+    if(fr && fr.email) return String(fr.email).trim().toLowerCase();
+    return '';
+  }
   const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
-  async function chooseMode(mode){
-    if((draftPartnerMode||state.partnerMode)===mode) return;
-    if(mode==='friend' && !requireAuth({view:'blocking',message:'Log in to use Friend accountability.',action:()=>chooseMode('friend')})) return;
-    if(mode==='friend'){
-      draftPartnerMode='friend';
-      renderPartner(); renderBlocking();
+  async function chooseMode(mode, explicitPartnerEmail = ''){
+    const activeMode = state.partnerMode || '';
+    if(activeMode === mode && !explicitPartnerEmail) return;
+
+    // Surface any pending partner approval request immediately rather than pretending a switch started.
+    if(activeMode === 'friend' && state.modeSwitch && state.modeSwitch.status === 'pending'){
+      await ask({
+        title:'Mode change awaiting partner approval',
+        ok:'OK',
+        cancel:false,
+        body:'A mode-change request is already pending with your Accountability Partner. '
+           + 'Friend mode stays active until your partner approves or rejects the request.'
+      });
+      await syncFromServer();
+      renderPartner();
       return;
     }
-    const prev={mode:state.partnerMode,email:state.partnerEmail,pending:clone(state.pending)};
-    state.partnerMode=mode; state.partnerEmail=''; draftPartnerMode=null;
-    if(isApiAuthed()){
-      let okSave = await saveToServer();
-      // Friend -> Myself requires the exact server-issued confirmation text first;
-      // when protection is ON the partner approval is still required afterwards.
-      if(!okSave && mode==='myself' && prev.mode==='friend' && await myselfModeSwitchFlow()){
-        state.partnerMode=mode; state.partnerEmail='';
-        okSave = await saveToServer();
+
+    if(mode === 'friend' && !requireAuth({view:'blocking',message:'Log in to use Friend accountability.',action:()=>chooseMode('friend')})) return;
+
+    // Switching TO Friend mode:
+    if(mode === 'friend'){
+      const partnerEmail = explicitPartnerEmail || findAcceptedFriendEmail();
+      if(!partnerEmail){
+        if(activeMode === 'myself' || activeMode === 'timedelay'){
+          await ask({
+            title:'Accepted partner required before switching',
+            ok:'Open partner invite',
+            cancel:false,
+            body:'You are currently in ' + MODES[activeMode].t + ' mode.\n\n'
+               + 'Switching to Friend mode requires an accepted Accountability Partner invitation AND '
+               + 'completing your ' + MODES[activeMode].t + ' authorization. '
+               + 'Your current mode stays active until both steps are finished.'
+          });
+        }
+        draftPartnerMode = 'friend';
+        renderPartner(); renderBlocking();
+        return;
       }
-      if(!okSave){
-        state.partnerMode=prev.mode;state.partnerEmail=prev.email;state.pending=prev.pending;
-        await syncFromServer(); // pick up a pending partner approval for the mode change
-        renderPartner();return;
+      // Accepted partner exists — enforce current mode authorization BEFORE changing state.
+      if(isApiAuthed()){
+        if(activeMode === 'myself' || activeMode === 'timedelay' || protectionIsActive()){
+          const okGate = await gate('Switch accountability mode to Friend', 'partner');
+          if(!okGate){ renderPartner(); renderBlocking(); return; }
+        }
+        try{
+          const updated = await MFAuth.request('/user/data', 'PUT', {
+            partnerMode: 'friend',
+            partnerEmail
+          });
+          state = applyState(updated);
+          draftPartnerMode = null;
+          try{ localStorage.setItem(KEY, JSON.stringify(state)); }catch(e){}
+          renderPartner(); renderBlocking();
+          toast('Friend mode is now active');
+        }catch(err){
+          await syncFromServer();
+          renderPartner(); renderBlocking();
+          await ask({title:'Could not switch to Friend mode', ok:'OK', cancel:false,
+            body: err.message || 'Complete the required authorization before switching modes.'});
+        }
+        return;
       }
-    } else save(true);
-    renderPartner(); renderBlocking(); toast(MODES[mode].t+' is now active');
+      // Local mode fallback
+      if(activeMode && !(await gate('Switch accountability mode to Friend', 'partner'))) return;
+      state.partnerMode = 'friend'; state.partnerEmail = partnerEmail; draftPartnerMode = null;
+      save(true); renderPartner(); renderBlocking(); toast('Friend mode is now active');
+      return;
+    }
+
+    // Switching TO Myself mode (from none, TimeDelay, OR Friend):
+    // Always show the prominent 4-5 line confirmation + acknowledgement + random text challenge.
+    if(mode === 'myself'){
+      if(activeMode === 'timedelay'){
+        const delayOk = await gateDelay('Switch from TimeDelay to Myself', 'partner');
+        if(!delayOk){ renderPartner(); renderBlocking(); return; }
+      }
+      const subtitle = activeMode === 'friend'
+        ? 'Switching from Friend mode requires typing the verification text below. Uninstall Protection will be turned off once it is accepted.'
+        : (activeMode === 'timedelay' ? 'TimeDelay waiting period verified.' : '');
+      const confirmed = await myselfModeSwitchFlow(subtitle);
+      if(!confirmed){ renderPartner(); renderBlocking(); return; }
+
+      if(isApiAuthed()){
+        try{
+          const updated = await MFAuth.request('/user/data', 'PUT', {
+            partnerMode: 'myself',
+            partnerEmail: ''
+          });
+          state = applyState(updated);
+          draftPartnerMode = null;
+          try{ localStorage.setItem(KEY, JSON.stringify(state)); }catch(e){}
+          renderPartner(); renderBlocking();
+          toast('Myself mode is now active');
+        }catch(err){
+          await syncFromServer();
+          renderPartner(); renderBlocking();
+          await ask({
+            title: err.status === 409 ? 'Partner approval required' : 'Mode switch restricted',
+            ok: 'OK',
+            cancel: false,
+            body: err.message || 'Your current accountability mode remains active until the required authorization is completed.'
+          });
+        }
+        return;
+      }
+      state.partnerMode = 'myself'; state.partnerEmail = ''; draftPartnerMode = null;
+      save(true); renderPartner(); renderBlocking(); toast('Myself mode is now active');
+      return;
+    }
+
+    // Switching TO TimeDelay mode (from none, Myself, OR Friend):
+    if(mode === 'timedelay'){
+      if(activeMode === 'myself'){
+        const okGate = await gate('Switch from Myself to TimeDelay', 'partner');
+        if(!okGate){ renderPartner(); renderBlocking(); return; }
+      }
+      if(isApiAuthed()){
+        try{
+          const updated = await MFAuth.request('/user/data', 'PUT', {
+            partnerMode: 'timedelay',
+            partnerEmail: ''
+          });
+          state = applyState(updated);
+          draftPartnerMode = null;
+          try{ localStorage.setItem(KEY, JSON.stringify(state)); }catch(e){}
+          renderPartner(); renderBlocking();
+          toast('TimeDelay is now active');
+        }catch(err){
+          await syncFromServer();
+          renderPartner(); renderBlocking();
+          await ask({
+            title: err.status === 409 ? 'Partner approval required' : 'Mode switch restricted',
+            ok: 'OK',
+            cancel: false,
+            body: err.message || 'Your current accountability mode remains active until the required authorization is completed.'
+          });
+        }
+        return;
+      }
+      if(activeMode === 'friend'){
+        toast('Switching from Friend mode requires backend partner approval.');
+        return;
+      }
+      state.partnerMode = 'timedelay'; state.partnerEmail = ''; draftPartnerMode = null;
+      save(true); renderPartner(); renderBlocking(); toast('TimeDelay is now active');
+    }
   }
 
   async function changeUninstallProtection(){
@@ -644,11 +809,11 @@
       await disableUninstallProtection();
       return;
     }
-    // Uninstall protection requires a configured accountability partner —
-    // otherwise disabling protected settings could never be authorized.
-    if(!String(state.partnerEmail||'').trim()){
+    // Friend mode needs a configured partner so protected settings can be
+    // authorized. Myself mode is self-sufficient — no Friend required.
+    if(state.partnerMode === 'friend' && !String(state.partnerEmail||'').trim()){
       const setup = await ask({title:'Accountability Partner required',
-        body:'Uninstall Protection needs an Accountability Partner so protected settings can only be changed with their approval.\n\nSet one up first under Accountability Partner → Friend.',
+        body:'Friend mode needs an Accountability Partner so protected settings can only be changed with their approval.\n\nSet one up first under Accountability Partner → Friend.',
         ok:'Open partner settings', cancelText:'Cancel'});
       if(setup !== null){ setPartnerOpen(true); $('partnerCard')?.scrollIntoView({behavior:'smooth'}); }
       return;
@@ -699,12 +864,18 @@
     catch(e){ toast(e.message||'The confirmation could not be started.'); return; }
     const phrase = String(req.phrase || '');
     const waitMs = Math.max(0, Number(req.remainingMillis) || 0);
-    const waitText = waitMs > 0 ? fmtProtectionRemaining(waitMs) : 'no waiting period';
+    const mode = String(req.mode || st.mode || 'myself');
+    const waitText = waitMs > 0 ? fmtProtectionRemaining(waitMs) : '';
+    const bodyText = mode === 'friend'
+      ? 'Your protection is currently enabled. This action requires the configured waiting period'
+        + (waitText ? ' (' + waitText + ')' : '')
+        + " and your Accountability Partner's approval. Complete the required confirmation process after the restrictions are satisfied."
+      : 'Your protection is currently enabled. To disable it, enter the complete random confirmation text below.'
+        + (waitText ? ' A waiting period of ' + waitText + ' also applies.' : '')
+        + ' Once confirmed, your protection will be turned OFF.';
     const typed = await ask({
       title:'Are you sure you want to disable Uninstall Protection?',
-      body:'Your protection is currently enabled. Disabling it requires completing the confirmation '
-         + 'process and waiting for the configured period (' + waitText + ').\n\n'
-         + 'Type this exact phrase to confirm:\n\n' + phrase,
+      body:bodyText + '\n\nType this exact phrase to confirm:\n\n' + phrase,
       input:phrase, ok:'Confirm'});
     if(typeof typed !== 'string') return;
     let out;
@@ -1047,9 +1218,8 @@
   async function removeItem(idx){
     const val = currentItems()[idx];
     if(val === undefined) return;
-    // The backend is authoritative: while Accountability Protection is ON it refuses the
-    // delete for an existing entry and emails the partner a rule-specific approval request.
-    // There is no frontend-only path around this.
+    // The backend is authoritative: while Accountability OR Uninstall Protection is ON it
+    // refuses direct deletion and requires the active Accountability authorization mechanism.
     if(isApiAuthed()){
       const q = `?listType=${encodeURIComponent(mainTab)}&itemType=${encodeURIComponent(subTab)}&value=${encodeURIComponent(val)}`;
       try{
@@ -1059,14 +1229,22 @@
         save(true); renderList();
       }catch(err){
         if(err.status === 403){
-          // The backend decides the mode: Friend -> partner email approval;
-          // Myself -> a persisted confirmation phrase + server-side waiting period.
+          // The backend decides the active mode: Friend -> partner email approval;
+          // TimeDelay -> 24-hour waiting period; Myself -> persisted confirmation phrase (+ wait if locked).
           try{
             const st = await MFAuth.request('/accountability/blocklist/approval?listType='
               + encodeURIComponent(mainTab) + '&itemType=' + encodeURIComponent(subTab)
               + '&value=' + encodeURIComponent(val), 'GET');
             if(st.mode === 'myself'){
               await myselfDeleteFlow(st.featureKey, val, idx);
+            }else if(st.mode === 'timedelay'){
+              const ok = await gateDelay('Remove "' + val + '" from Blocklist', st.featureKey);
+              if(ok){
+                const res2 = await MFAuth.request('/blocklist' + q, 'DELETE');
+                if(res2 && res2.lists) state.lists = res2.lists;
+                else currentItems().splice(idx, 1);
+                save(true); renderList(); toast('Removed');
+              }
             }else{
               await ask({title:'Partner approval required', ok:'OK', cancel:false,
                 body:(err.message || 'Your Accountability Partner must approve this removal.')
@@ -1080,14 +1258,106 @@
       }
       return;
     }
+    if((state.partnerMode || protectionIsActive())
+        && !(await gate('Remove "' + val + '" from Blocklist', 'blocklist:' + mainTab + ':' + subTab + ':' + val.toLowerCase()))){
+      return;
+    }
     currentItems().splice(idx, 1); save(true); renderList();
   }
 
-  /* Friend -> Myself confirmation: phrase + server-side waiting period live in
+  /* Prominent, spacious Myself mode confirmation dialog requiring:
+     1) reading a 5-line warning about taking personal responsibility,
+     2) explicitly checking the acknowledgement box,
+     3) typing the exact random verification text. */
+  function confirmMyselfModeModal({ title='Confirm Myself Accountability Mode', phrase, waitMillis=0, subtitle='' }){
+    return new Promise(resolve => {
+      const mDlg = $('myselfDlg');
+      const form = $('myselfDlgForm');
+      const ack = $('myselfAck');
+      const inp = $('myselfInput');
+      const okBtn = $('myselfOk');
+      const cancelBtn = $('myselfCancel');
+      const errEl = $('myselfErr');
+      const subEl = $('myselfDlgSub');
+      const phraseEl = $('myselfPhrase');
+
+      $('myselfDlgTitle').textContent = title;
+      const notes = [];
+      if(subtitle) notes.push(subtitle);
+      if(waitMillis > 0) notes.push('Server waiting period active: ' + fmtProtectionRemaining(waitMillis) + ' remaining.');
+      subEl.textContent = notes.join(' · ');
+      subEl.hidden = !subEl.textContent;
+
+      phraseEl.textContent = phrase;
+      ack.checked = false;
+      inp.value = '';
+      errEl.textContent = ''; errEl.hidden = true;
+
+      const normText = s => String(s || '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').trim();
+      const updateReady = () => {
+        okBtn.disabled = !(ack.checked && normText(inp.value) === phrase);
+      };
+      updateReady();
+
+      let finished = false;
+      const finish = val => {
+        if(finished) return;
+        finished = true;
+        ack.onchange = null;
+        inp.oninput = null;
+        inp.onpaste = null;
+        inp.ondrop = null;
+        phraseEl.oncopy = null;
+        phraseEl.oncut = null;
+        cancelBtn.onclick = null;
+        form.onsubmit = null;
+        mDlg.removeEventListener('cancel', onCancel);
+        if(mDlg.open) mDlg.close();
+        resolve(val);
+      };
+      const onCancel = e => { e.preventDefault(); finish(null); };
+
+      ack.onchange = () => {
+        errEl.hidden = true;
+        updateReady();
+      };
+      inp.oninput = () => {
+        errEl.hidden = true;
+        updateReady();
+      };
+      cancelBtn.onclick = () => finish(null);
+      mDlg.addEventListener('cancel', onCancel);
+      form.onsubmit = e => {
+        e.preventDefault();
+        if(!ack.checked){
+          errEl.textContent = 'Please check the acknowledgement box to confirm you understand.';
+          errEl.hidden = false;
+          return;
+        }
+        const typed = normText(inp.value);
+        if(typed !== phrase){
+          errEl.textContent = 'The verification text did not match exactly. Check every character and try again.';
+          errEl.hidden = false;
+          inp.focus();
+          return;
+        }
+        finish(typed);
+      };
+
+      mDlg.showModal();
+    });
+  }
+
+  /* Switching to Myself mode confirmation: phrase + server-side waiting period live in
      ProtectedActionState, so refresh/restart cannot reset them. Returns true only
      when the backend will accept the mode change on the next save. */
-  async function myselfModeSwitchFlow(){
+  async function myselfModeSwitchFlow(subtitle = ''){
     const key = 'partner:mode:myself';
+    if(!isApiAuthed()){
+      const phrase = rnd(18);
+      const typed = await confirmMyselfModeModal({ phrase, waitMillis: 0, subtitle });
+      return typed === phrase;
+    }
     for(let attempt = 0; attempt < 3; attempt++){
       let cur;
       try{ cur = await MFAuth.request('/accountability/myself/status?actionKey=' + encodeURIComponent(key), 'GET'); }
@@ -1098,11 +1368,7 @@
       catch(e){ toast(e.message); return false; }
       const phrase = String(start.phrase || '');
       const wait = Math.max(0, Number(start.remainingMillis) || 0);
-      const typed = await ask({title:'Confirm mode change', ok:'Confirm', cancelText:'Cancel',
-        body:'Switching to Myself mode requires the exact confirmation text'
-          + (wait > 0 ? ' and the server-side waiting period (' + fmtProtectionRemaining(wait) + ').' : '.')
-          + '\n\nType this exact phrase:\n\n' + phrase,
-        input:phrase});
+      const typed = await confirmMyselfModeModal({ phrase, waitMillis: wait, subtitle });
       if(typeof typed !== 'string') return false;
       let out;
       try{ out = await MFAuth.request('/accountability/myself/confirm', 'POST', { actionKey: key, phrase: typed }); }
@@ -1111,8 +1377,8 @@
         toast(e.message); return false;
       }
       if(out.ready) return true;
-      await ask({title:'Confirmation accepted', ok:'OK', cancel:false,
-        body:'Your confirmation was accepted. The mode change completes after the waiting period ends ('
+      await ask({title:'Confirmation accepted — waiting period active', ok:'OK', cancel:false,
+        body:'Your confirmation was accepted. Switching to Myself mode stays locked until the waiting period ends ('
           + fmtProtectionRemaining(Number(out.remainingMillis) || 0)
           + '). Try switching to Myself again afterwards.'});
       return false;
@@ -1204,9 +1470,15 @@
       const verified = api ? (u.emailVerified ? ' · Verified' : ' · Email unverified') : '';
       $('acctMeta').textContent = (api ? 'Signed in' : 'Local account on this device') + verified + since;
       $('btnVerifyEmail').hidden = !api || !!u.emailVerified;
-      setMsg('acctNotice', api && !u.emailVerified
-        ? 'Your email is not verified. Use Verify email below to receive and enter the 6-digit code.'
-        : '');
+      const protOn = protectionIsActive();
+      const noticeParts = [];
+      if(api && !u.emailVerified){
+        noticeParts.push('Your email is not verified. Use Verify email below to receive and enter the 6-digit code.');
+      }
+      if(protOn){
+        noticeParts.push('Uninstall Protection is enabled. Direct logout is restricted until Uninstall Protection is disabled through the authorised process.');
+      }
+      setMsg('acctNotice', noticeParts.join(' '));
     } else {
       setMsg('acctNotice');
       $('btnVerifyEmail').hidden = true;
@@ -1448,7 +1720,14 @@
     proceed(); // anonymous accept/reject via secure token — no account needed
   }
 
+  let logoutPollTimer = null;
   function completeLogout(){
+    if(logoutPollTimer){ clearInterval(logoutPollTimer); logoutPollTimer = null; }
+    if(partnerPollTimer){ clearInterval(partnerPollTimer); partnerPollTimer = null; }
+    pendingAuth = null;
+    draftPartnerMode = null;
+    friendsData = null;
+    authMode = 'signup';
     state = clone(DEFAULTS);
     try{ localStorage.removeItem(KEY); }catch(e){}
     restoreFocusTimer();
@@ -1458,7 +1737,7 @@
   }
 
   /* Protected logout (API mode). Returns true only when the server session is
-     actually gone — never clears local credentials while a request is pending. */
+     actually gone — never clears local credentials while protection is active. */
   async function protectedLogout(){
     let st;
     try{ st = await MFAuth.request('/auth/logout/status', 'GET'); }
@@ -1468,58 +1747,23 @@
       try{ await MFAuth.logout(); return true; }
       catch(e){ toast(e.message || 'Logout failed.'); return false; }
     }
-    if(st.mode === 'friend'){
-      try{ await MFAuth.request('/auth/logout/request', 'POST', {}); }
-      catch(e){ toast(e.message || 'The logout approval request could not be sent.'); return false; }
-      // Poll until the partner's approval is applied server-side (or the session dies).
-      const poll = setInterval(async () => {
-        try{
-          const s = await MFAuth.request('/auth/logout/status', 'GET');
-          if(s.loggedOut){ clearInterval(poll); completeLogout(); }
-        }catch(e){
-          if(e.status === 401){ clearInterval(poll); completeLogout(); }
-        }
-      }, 5000);
-      await ask({title:'Logout needs partner approval', ok:'OK', cancel:false,
-        body:'Uninstall Protection is active, so logging out requires your Accountability Partner\u2019s approval. '
-          + 'An approval request was emailed to them.\n\nYour session stays active until they approve — '
-          + 'this page signs you out automatically once it is applied.'});
-      return false;
+    const modeLabel = st.mode === 'friend'
+      ? 'your Accountability Partner\u2019s approval'
+      : 'your Myself confirmation and waiting period';
+    const choice = await ask({
+      title:'Logout blocked — Uninstall Protection is ON',
+      ok:'Go to Blocking settings',
+      cancelText:'Close',
+      body:'You cannot log out directly while Uninstall Protection is enabled.\n\n'
+        + 'To log out, you must first disable Uninstall Protection through the authorised process '
+        + '(' + modeLabel + ') under Blocking \u2192 Advanced Blocking.'
+        + (st.status === 'pending'
+          ? '\n\nAn authorised logout request is currently pending.'
+          : '')
+    });
+    if(choice){
+      location.hash = '#blocking';
     }
-    // Myself mode: server-issued phrase + authoritative waiting period.
-    let req;
-    try{ req = await MFAuth.request('/auth/logout/request', 'POST', {}); }
-    catch(e){ toast(e.message || 'The logout confirmation could not be started.'); return false; }
-    if(req.loggedOut) return true;
-    for(let attempt = 0; attempt < 3; attempt++){
-      let start = req;
-      if(attempt > 0){
-        try{ start = await MFAuth.request('/auth/logout/request', 'POST', {}); }
-        catch(e){ toast(e.message); return false; }
-      }
-      const phrase = String(start.phrase || '');
-      if(!phrase){ toast('No confirmation phrase was issued. Try again.'); return false; }
-      const wait = Math.max(0, Number(start.remainingMillis) || 0);
-      const typed = await ask({title:'Confirm logout', ok:'Confirm logout', cancelText:'Cancel',
-        body:'Uninstall Protection is active, so logging out requires your Myself confirmation'
-          + (wait > 0 ? ' and the server-side waiting period (' + fmtProtectionRemaining(wait) + ').' : '.')
-          + '\n\nType this exact phrase:\n\n' + phrase,
-        input:phrase});
-      if(typeof typed !== 'string') return false;
-      let out;
-      try{ out = await MFAuth.request('/auth/logout/confirm', 'POST', { phrase: typed }); }
-      catch(e){
-        if(/expired/i.test(e.message || '')) continue; // fresh phrase, same waiting period
-        toast(e.message); return false;
-      }
-      if(out.loggedOut) return true;
-      await ask({title:'Confirmation accepted', ok:'OK', cancel:false,
-        body:'Your confirmation was accepted, but the waiting period is still running ('
-          + fmtProtectionRemaining(Number(out.remainingMillis) || 0)
-          + '). The session logs out automatically once it ends — start logout again afterwards for a fresh phrase.'});
-      return false;
-    }
-    toast('Could not complete the confirmation. Try again.');
     return false;
   }
 
@@ -1563,28 +1807,105 @@
     $('resetRequestForm').onsubmit = submitResetRequest;
     $('resetForm').onsubmit = submitReset;
     $('resetBack').onclick = () => { authMode = 'login'; renderAccount(); };
-    $('btnPairExt').onclick = async () => {
+    const pairDlg = $('pairDlg');
+    let pairTimerId = null, pairExpiresAt = 0, currentPairCode = '';
+    const stopPairTimer = () => { if(pairTimerId){ clearInterval(pairTimerId); pairTimerId = null; } };
+    const updatePairCountdown = () => {
+      const rem = Math.max(0, Math.ceil((pairExpiresAt - Date.now()) / 1000));
+      const m = Math.floor(rem / 60), s = String(rem % 60).padStart(2, '0');
+      $('pairTimer').textContent = rem > 0 ? `${m}:${s}` : 'Expired';
+      if(rem <= 0){
+        stopPairTimer();
+        $('pairCopyBtn').disabled = true;
+        setMsg('pairErr', 'This pairing code has expired. Click "New Code" to generate a fresh one.');
+      }
+    };
+    const generatePairCode = async () => {
+      stopPairTimer();
+      setMsg('pairCopyMsg'); setMsg('pairErr');
+      $('pairCode').textContent = '…';
+      $('pairCopyBtn').disabled = true;
+      $('pairRegenBtn').disabled = true;
+      currentPairCode = '';
       try{
         const r = await MFAuth.request('/device/pair','POST',{});
-        await ask({title:'Connect extension', cancel:false, ok:'Done',
-          body:'In the extension Options page, choose "Pair with dashboard" and enter this code within 5 minutes:\n\n'+r.code
-             + '\n\nIncognito: MindFort cannot turn this on for you. Open chrome://extensions → MindFort → Details and enable "Allow in Incognito". Blocking then applies in Incognito windows as well.'
-             + '\n\nUninstalling: on a normal personal Chrome, MindFort cannot stop you disabling or removing the extension — Chrome gives extensions no way to do that. Only a managed/force-installed browser profile can enforce it by policy.'});
-      }catch(e){ toast(e.message); }
+        currentPairCode = String(r.code || '').trim();
+        const ttlSec = Number(r.expiresInSeconds) > 0 ? Number(r.expiresInSeconds) : 300;
+        pairExpiresAt = Date.now() + ttlSec * 1000;
+        $('pairCode').textContent = currentPairCode || '--------';
+        $('pairCopyBtn').disabled = !currentPairCode;
+        updatePairCountdown();
+        pairTimerId = setInterval(updatePairCountdown, 1000);
+      }catch(e){
+        $('pairCode').textContent = '--------';
+        setMsg('pairErr', e.message || 'Could not generate a pairing code. Please try again.');
+      }finally{
+        $('pairRegenBtn').disabled = false;
+      }
+    };
+    const copyPairCode = async () => {
+      if(!currentPairCode) return;
+      setMsg('pairErr');
+      let copied = false;
+      try{
+        if(navigator.clipboard && navigator.clipboard.writeText){
+          await navigator.clipboard.writeText(currentPairCode);
+          copied = true;
+        }
+      }catch(_){ copied = false; }
+      if(!copied){
+        try{
+          const ta = document.createElement('textarea');
+          ta.value = currentPairCode;
+          ta.style.position = 'fixed'; ta.style.opacity = '0';
+          pairDlg.appendChild(ta); ta.select();
+          copied = document.execCommand('copy');
+          ta.remove();
+        }catch(_){ copied = false; }
+      }
+      if(copied){
+        setMsg('pairCopyMsg', 'Code copied! Now paste it into your browser extension.');
+        $('pairCopyBtn').textContent = 'Copied';
+        setTimeout(() => { if($('pairCopyBtn')) $('pairCopyBtn').textContent = 'Copy Code'; }, 1800);
+      }else{
+        setMsg('pairErr', 'Could not copy automatically. Select the code and press Ctrl+C.');
+      }
+    };
+    $('pairCopyBtn').onclick = copyPairCode;
+    $('pairRegenBtn').onclick = generatePairCode;
+    $('pairCloseBtn').onclick = () => { stopPairTimer(); if(pairDlg.open) pairDlg.close(); };
+    pairDlg.addEventListener('close', stopPairTimer);
+    pairDlg.addEventListener('click', e => { if(e.target === pairDlg){ stopPairTimer(); pairDlg.close(); } });
+    $('btnPairExt').onclick = async () => {
+      if(!isApiAuthed()){
+        toast('Log in to connect your browser extension.');
+        return;
+      }
+      if(!pairDlg.open) pairDlg.showModal();
+      await generatePairCode();
     };
     $('btnLogout').onclick = async () => {
-      pendingAuth = null;
-      draftPartnerMode = null;
-      friendsData = null;
-      if(partnerPollTimer){ clearInterval(partnerPollTimer); partnerPollTimer = null; }
-      authMode = 'signup';
-      // While Uninstall Protection is ON, logout itself is a protected action:
-      // Friend mode needs partner approval, Myself mode needs the phrase + wait.
-      // The backend decides; this UI only drives the flow. Local mode is unaffected.
-      if(isApiAuthed() && !(await protectedLogout())){
-        renderBlocking(); renderAccount();
-        return; // still signed in — approval or waiting period is pending
+      if(isApiAuthed()){
+        // While Uninstall Protection is ON, direct logout is refused on both backend and UI.
+        // Do not clear local state or timers until the server actually ends the session.
+        if(!(await protectedLogout())){
+          renderBlocking(); renderAccount();
+          return;
+        }
+        completeLogout();
+        return;
       }
+      if(protectionIsActive() || state.toggles.uninstall){
+        await ask({
+          title:'Logout blocked — Uninstall Protection is ON',
+          ok:'OK',
+          cancel:false,
+          body:'You cannot log out directly while Uninstall Protection is enabled. '
+            + 'Disable Uninstall Protection first through the authorised process.'
+        });
+        return;
+      }
+      await MFAuth.logout();
       completeLogout();
     };
     $('btnDeleteAcct').onclick = async () => {

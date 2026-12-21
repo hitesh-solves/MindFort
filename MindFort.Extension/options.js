@@ -1,6 +1,9 @@
 const $ = id => document.getElementById(id);
 const st = $('st');
-function show(t, ok){ st.textContent = t; st.style.color = ok === false ? '#c0392b' : '#2e7d32'; }
+function show(t, ok){
+  st.textContent = t;
+  st.className = ok === false ? 'err' : (ok === true ? 'ok' : '');
+}
 
 (async () => {
   const c = await chrome.storage.local.get(['mf_apiBase','mf_token','mf_state']);
@@ -9,31 +12,43 @@ function show(t, ok){ st.textContent = t; st.style.color = ok === false ? '#c039
   renderState(c.mf_state);
 })();
 function renderState(s){
-  if(!s){ show('Not synced yet.', null); return; }
-  const inst = s.installedCount != null ? ` · ${s.installedCount} installed in Chrome` : '';
-  const diag = (s.rulesReceived != null) ? `\nConfig: ${s.rulesReceived} rules received → ${s.rulesGenerated||0} generated${inst}${s.version != null ? ' · v'+s.version : ''}` : '';
-  show(`Last sync: ${s.lastSyncOk ? 'OK' : 'FAILED'} · ${s.ruleCount||0} rules${inst} · ${s.lastSyncAt ? new Date(s.lastSyncAt).toLocaleString() : 'never'}${s.lastError ? '\nError: '+s.lastError : ''}${diag}`, s.lastSyncOk);
+  if(!s){ show('Not connected yet. Follow Steps 1 and 2 above to pair this browser.', null); return; }
+  const inst = s.installedCount != null ? ` (${s.installedCount} rules active in this browser)` : '';
+  if(s.lastSyncOk){
+    show(`Paired & synced${inst}\nLast sync: ${s.lastSyncAt ? new Date(s.lastSyncAt).toLocaleString() : 'just now'}`, true);
+  }else if(s.lastError === 'not_configured'){
+    show('Not connected yet. Follow Steps 1 and 2 above to pair this browser.', null);
+  }else{
+    show(`Connection needs attention.\nLast sync failed: ${s.lastError || 'unknown error'}`, false);
+  }
 }
 function validApiBase(v){
   try { const u = new URL(v); return /^https?:$/.test(u.protocol); } catch(e){ return false; }
 }
 $('pair').onclick = async () => {
-  const code = $('pcode').value.trim();
+  const code = $('pcode').value.replace(/\D+/g,'').trim();
   const base = $('api').value.trim().replace(/\/+$/,'');
-  if(!validApiBase(base)){ show('Set a valid API base URL first.', false); return; }
-  if(!/^\d{8}$/.test(code)){ show('Enter the 8-digit pairing code from the dashboard.', false); return; }
-  show('Redeeming code…');
+  if(!validApiBase(base)){ show('Set a valid Backend API URL in Advanced Settings first.', false); return; }
+  if(!/^\d{8}$/.test(code)){ show('Enter the 8-digit pairing code copied from your MindFort dashboard.', false); return; }
+  const btn = $('pair');
+  btn.disabled = true;
+  show('Connecting this browser to your MindFort account…', null);
   try{
     const res = await fetch(base + '/device/pair/redeem', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({code})});
     const d = await res.json().catch(()=>({}));
-    if(!res.ok){ show(d.error || ('Pairing failed: HTTP '+res.status), false); return; }
+    if(!res.ok){ show(d.error || ('Pairing failed (HTTP '+res.status+'). Generate a new code in your dashboard.'), false); return; }
     $('tok').value = d.token || '';
+    $('pcode').value = '';
     await chrome.storage.local.set({ mf_apiBase: base, mf_token: d.token });
-    show('Paired as ' + ((d.user&&d.user.email)||'') + ' — syncing…', true);
+    show('Paired as ' + ((d.user&&d.user.email)||'your account') + ' — syncing your blocking rules…', true);
     chrome.runtime.sendMessage({type:'MF_SYNC'}, () => setTimeout(async () => {
       const c = await chrome.storage.local.get('mf_state'); renderState(c.mf_state);
     }, 1500));
-  }catch(e){ show('Cannot reach backend — is it running? ('+(e.message||e)+')', false); }
+  }catch(e){
+    show('Cannot reach the MindFort server at ' + base + '. Make sure MindFort is running and try again.', false);
+  }finally{
+    btn.disabled = false;
+  }
 };
 $('save').onclick = async () => {
   const base = $('api').value.trim().replace(/\/+$/,'');

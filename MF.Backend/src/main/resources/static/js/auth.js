@@ -168,9 +168,10 @@
       if (API) {
         try { await call('/auth/logout', 'POST'); }
         catch (e) {
-          // 403 = protection still active (partner approval / Myself wait pending):
-          // keep the local session so the user is NOT signed out prematurely.
-          if (e && e.status === 403) throw e;
+          // Only clear local credentials if the server confirms the session is already gone (401).
+          // On 403 (Uninstall Protection active) or any other failure (SMTP/network/5xx),
+          // keep the local session intact so logout restrictions can never be bypassed.
+          if (!e || e.status !== 401) throw e;
         }
         drop(TOKEN); drop(USER); drop('mindfort.v2');
       }
