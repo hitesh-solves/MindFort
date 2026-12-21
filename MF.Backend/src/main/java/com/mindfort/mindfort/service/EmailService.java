@@ -29,11 +29,17 @@ public class EmailService {
     @Autowired
     private SmtpDiagnosticService smtpDiagnosticService;
 
+    @Autowired(required = false)
+    private ResendMailTransport resendTransport;
+
     @Value("${mindfort.otp.expiry-minutes:15}")
     private long otpExpiryMinutes = 15;
 
     public boolean isSmtpConfigured() {
-        return smtpConfiguration != null && smtpConfiguration.isConfigured();
+        // Callers use this as "can this instance send email at all" — true when either
+        // the SMTP transport or the Resend HTTPS transport is configured.
+        return (smtpConfiguration != null && smtpConfiguration.isConfigured())
+                || (resendTransport != null && resendTransport.isConfigured());
     }
 
     public SmtpStatus lastDeliveryStatus() {
@@ -142,6 +148,9 @@ public class EmailService {
             log.warn("[MindFort Mail] id={} purpose=\"{}\" status=SKIPPED reason=blank-recipient", correlationId, purpose);
             return false;
         }
+        if (resendTransport != null && resendTransport.isConfigured()) {
+            return sendViaResend(correlationId, purpose, recipient, subject, text, html);
+        }
         if (!isSmtpConfigured() || mailSender == null) {
             smtpDiagnosticService.recordDelivery(SmtpStatus.NOT_CONFIGURED);
             log.warn("[MindFort Mail] id={} purpose=\"{}\" recipient={} status=FAILED category=NOT_CONFIGURED",
@@ -174,6 +183,25 @@ public class EmailService {
                     transport, SmtpFailureClassifier.phase(ex), SmtpFailureClassifier.safeClassChain(ex));
             return false;
         }
+    }
+
+    /**
+     * HTTPS transport path (Resend). Success is only reported when the API accepts the
+     * message; failures are logged with the HTTP status code, never the response body.
+     */
+    private boolean sendViaResend(String correlationId, String purpose, String recipient,
+                                  String subject, String text, String html) {
+        if (resendTransport.send(recipient, subject, text, html)) {
+            smtpDiagnosticService.recordDelivery(SmtpStatus.READY);
+            log.info("[MindFort Mail] id={} purpose=\"{}\" recipient={} status=API_ACCEPTED transport=resend "
+                            + "note=\"provider accepted the message; inbox delivery is not confirmed\"",
+                    correlationId, purpose, maskEmail(recipient));
+            return true;
+        }
+        smtpDiagnosticService.recordDelivery(SmtpStatus.CONNECTION_FAILED);
+        log.warn("[MindFort Mail] id={} purpose=\"{}\" recipient={} status=FAILED category=RESEND_API transport=resend",
+                correlationId, purpose, maskEmail(recipient));
+        return false;
     }
 
     /**
