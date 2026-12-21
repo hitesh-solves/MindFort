@@ -4,6 +4,41 @@ MindFort is a self-control and accountability dashboard with a Spring Boot backe
 a static web dashboard, and a Chrome extension that enforces blocking rules in the
 browser.
 
+## Try MindFort
+
+- **Live dashboard:** https://mindfort-neon.vercel.app/
+- **Chrome extension:** download `mindfort-extension.zip` from the
+  [latest GitHub Release](https://github.com/hitesh-solves/MindFort/releases/latest)
+
+### Install the extension (manual sideload — currently required)
+
+The extension is not yet on the Chrome Web Store, so it must be installed in
+Developer Mode:
+
+1. Download `mindfort-extension.zip` from the
+   [Releases page](https://github.com/hitesh-solves/MindFort/releases/latest) and
+   extract it to a folder you will keep (e.g. `MindFort.Extension/`).
+2. Open `chrome://extensions` in Chrome and enable **Developer mode** (top-right).
+3. Click **Load unpacked** and select the extracted folder.
+4. Create an account on the
+   [dashboard](https://mindfort-neon.vercel.app/) (email + OTP verification).
+5. In the dashboard, open **Account → Connect browser extension** to generate an
+   8-digit pairing code, then paste it into the extension's **Options** page and
+   click **Pair Browser**. Your block rules sync automatically.
+
+> Note: Chrome requires Developer Mode for unpacked extensions; disabling it or
+> removing the folder disconnects the extension. Chrome Web Store publishing is
+> planned but not yet done.
+
+### Limitations
+
+- Browser-level blocking only (Chrome, via `declarativeNetRequest`) — it does not
+  block other browsers or native apps.
+- Search-engine media/Telegram/WhatsApp blocking depends on each site's current
+  DOM/URL structure and may break when those sites change.
+- Uninstall Protection is a dashboard-level deterrent; an unmanaged browser
+  cannot be fully prevented from removing an extension.
+
 ## Features
 
 - **Blocklist / whitelist** of sites, keywords, and apps with per-rule options
@@ -79,7 +114,8 @@ See `MF.Backend/.env.example`. Key ones:
 | Variable | Purpose |
 |---|---|
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | Optional AI assist |
-| `SMTP_HOST/PORT/USER/PASS`, `MINDFORT_MAIL_FROM` | Outbound email (approvals, OTP) |
+| `SMTP_HOST/PORT/USER/PASS`, `MINDFORT_MAIL_FROM` | Outbound email via SMTP (local/dev) |
+| `RESEND_API_KEY` | Transactional email via Resend HTTPS API (used on Render, where outbound SMTP ports are blocked) |
 | `DB_URL/DB_USER/DB_PASSWORD` | Datasource overrides |
 | `URLHAUS_AUTH_KEY`, `OISD_ENABLED`, `STEVENBLACK_ENABLED`, `SB_PORN_ENABLED`, `SB_GAMBLING_ENABLED` | External blocklist feeds |
 | `MINDFORT_PUBLIC_BASE_URL` | Public base URL used in emailed links |
