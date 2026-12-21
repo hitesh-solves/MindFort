@@ -4,12 +4,15 @@
   "version": "0.1.0",
   "description": "Enforces your MindFort blocking rules in this browser. Browser-level protection only \u00e2\u20ac\u201d not system-wide.",
   "incognito": "spanning",
+  "icons": {
+    "16": "icon16.png",
+    "48": "icon48.png",
+    "128": "icon128.png"
+  },
   "permissions": [
     "storage",
     "alarms",
-    "declarativeNetRequest",
-    "declarativeNetRequestFeedback",
-    "tabs"
+    "declarativeNetRequest"
   ],
   "host_permissions": [
     "<all_urls>"
@@ -23,7 +26,12 @@
   },
   "action": {
     "default_popup": "popup.html",
-    "default_title": "MindFort"
+    "default_title": "MindFort",
+    "default_icon": {
+      "16": "icon16.png",
+      "48": "icon48.png",
+      "128": "icon128.png"
+    }
   },
   "options_page": "options.html",
   "declarative_net_request": {
