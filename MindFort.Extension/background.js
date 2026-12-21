@@ -7,7 +7,7 @@ const STATE_KEY = 'mf_state';
 
 async function getConfig() {
   const c = await chrome.storage.local.get(['mf_apiBase', 'mf_token']);
-  return {apiBase: (c.mf_apiBase || 'http://localhost:8080/api').replace(/\/$/, ''), token: c.mf_token || ''};
+  return {apiBase: (c.mf_apiBase || 'https://mindfort-backend.onrender.com/api').replace(/\/$/, ''), token: c.mf_token || ''};
 }
 
 async function fetchRules(cfg) {

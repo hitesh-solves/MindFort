@@ -7,7 +7,7 @@ function show(t, ok){
 
 (async () => {
   const c = await chrome.storage.local.get(['mf_apiBase','mf_token','mf_state']);
-  $('api').value = c.mf_apiBase || 'http://localhost:8080/api';
+  $('api').value = c.mf_apiBase || 'https://mindfort-backend.onrender.com/api';
   $('tok').value = c.mf_token || '';
   renderState(c.mf_state);
 })();
