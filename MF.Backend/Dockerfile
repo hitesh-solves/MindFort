@@ -4,6 +4,7 @@ WORKDIR /app
 COPY pom.xml .
 COPY .mvn .mvn
 COPY mvnw mvnw.cmd ./
+RUN chmod +x mvnw
 RUN ./mvnw -q -B dependency:go-offline || true
 COPY src ./src
 RUN ./mvnw -q -B -DskipTests package
