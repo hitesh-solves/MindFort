@@ -40,7 +40,6 @@ MF.Backend/           Spring Boot API + packaged dashboard (src/main/resources/s
   .env.example        environment variable template (no real secrets)
 MindFort/             dashboard static frontend (also packaged into the jar)
 MindFort.Extension/   Chrome extension (manifest v3)
-AGENTS.md             agent/contributor notes
 ```
 
 ## Backend setup
