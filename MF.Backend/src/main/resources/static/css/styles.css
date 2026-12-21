@@ -194,8 +194,11 @@ dialog{border:0;border-radius:18px;padding:22px;width:min(92vw,400px);margin:aut
 dialog::backdrop{background:rgba(16,24,40,.4)}
 dialog h3{font-size:1.1rem;font-weight:600;margin-bottom:8px}
 dialog p{color:#4b5260;margin-bottom:14px;line-height:1.45}
-dialog input{width:100%;border:1.5px solid var(--border);border-radius:12px;padding:11px 14px;margin-bottom:12px;background:#fff}
+dialog input{width:100%;border:1.5px solid var(--border);border-radius:12px;padding:11px 14px;margin-bottom:12px;background:#fff;font:inherit;color:var(--ink)}
 dialog input:focus{outline:none;border-color:var(--coral)}
+dialog textarea{width:100%;border:1.5px solid var(--border);border-radius:12px;padding:11px 14px;margin-bottom:12px;background:#fff;font:inherit;color:var(--ink);min-height:96px;resize:vertical;line-height:1.45}
+dialog textarea::placeholder{color:#9aa1ad}
+dialog textarea:focus{outline:none;border-color:var(--coral)}
 dialog .err{color:#c9302c;font-size:.92rem;margin:-4px 0 12px}
 .dlg-actions{display:flex;justify-content:flex-end;gap:10px}
 .dlg-actions .pill{height:40px}

@@ -1177,7 +1177,7 @@
   }
   async function addItem(){
     const list = mainTab === 'block' ? 'Blocklist' : 'Whitelist';
-    const v = await ask({title:'Add to '+list, input: subTab==='apps' ? 'App name' : 'Keyword or website', ok:'Add'});
+    const v = await ask({title:'Add to '+list, input: subTab==='apps' ? 'Enter app name...' : 'Enter keyword or website...', ok:'Add'});
     if(v === null || v === true) return;
     const n = norm(v);
     if(!n){ toast('Enter a valid '+(subTab==='apps'?'app name':'keyword or website')); return; }
@@ -1197,7 +1197,7 @@
     const oldVal = currentItems()[idx];
     if(oldVal === undefined) return;
     const list = mainTab === 'block' ? 'Blocklist' : 'Whitelist';
-    const v = await ask({title:'Edit rule in '+list, input: subTab==='apps' ? 'App name' : 'Keyword or website', value: oldVal, ok:'Save'});
+    const v = await ask({title:'Edit rule in '+list, input: subTab==='apps' ? 'Enter app name...' : 'Enter keyword or website...', value: oldVal, ok:'Save'});
     if(typeof v !== 'string') return;
     const n = norm(v);
     if(!n){ toast('Enter a valid '+(subTab==='apps'?'app name':'keyword or website')); return; }
